@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geo-readonly-mcp"
-version = "0.2.0"
+version = "0.2.1"
 description = "Lightweight Read-Only Spatial MCP Server (PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/Rasterio)"
 readme = "README.md"
 license = "Apache-2.0"

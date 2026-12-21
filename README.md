@@ -2,10 +2,14 @@
 
 # geo-readonly-mcp
 
+<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->
+
 English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/ci.yml)
 [![Release](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/release.yml/badge.svg)](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/release.yml)
+[![PyPI](https://img.shields.io/pypi/v/geo-readonly-mcp.svg)](https://pypi.org/project/geo-readonly-mcp/)
+[![GHCR](https://img.shields.io/badge/ghcr.io-hyncm%2Fgeo--readonly--mcp-blue)](https://github.com/HYNCM/geo-readonly-mcp/pkgs/container/geo-readonly-mcp)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 

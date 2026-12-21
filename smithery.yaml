@@ -1,0 +1,34 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      layersConfig:
+        type: string
+        title: Layers YAML Path
+        description: Optional path to a custom layers.yaml configuration file
+      readonlyDataDir:
+        type: string
+        title: Read-Only Data Directory
+        description: Directory containing GeoParquet, DuckDB, and COG assets
+      defaultTenant:
+        type: string
+        title: Default Tenant ID
+        default: tenant_bj_metro
+        description: Explicit tenant_id for fail-closed stdio isolation
+      postgisDsn:
+        type: string
+        title: PostGIS Read-Only DSN
+        description: Optional PostgreSQL/PostGIS read-only replica DSN
+  commandFunction: |-
+    (config) => {
+      const args = ["-m", "geo_mcp.server", "--transport", "stdio"];
+      if (config.layersConfig) {
+        args.push("--config", config.layersConfig);
+      }
+      const env = {};
+      if (config.readonlyDataDir) env.GEO_MCP_READONLY_DATA_DIR = config.readonlyDataDir;
+      if (config.defaultTenant) env.GEO_MCP_DEFAULT_STDIO_TENANT = config.defaultTenant;
+      if (config.postgisDsn) env.GEO_MCP_POSTGIS_DSN = config.postgisDsn;
+      return { command: "python", args, env };
+    }

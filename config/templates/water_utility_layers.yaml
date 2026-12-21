@@ -1,0 +1,41 @@
+# Starter template: Municipal Water Supply & Underground Pipeline Lifeline Monitoring
+layers:
+  - layer_id: water_pipeline_nodes
+    title: Municipal Water Pipeline Valves, Pump Stations & Pressure Nodes
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: api_ro.v_water_pipeline_nodes
+    postgis_view: api_ro.v_water_pipeline_nodes
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.1, 39.7, 116.8, 40.2]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: node_id
+    name_column: node_name
+    type_column: asset_type
+    risk_column: leak_risk_level
+    value_column: pressure_mpa
+    elevation_column: invert_elev_85_m
+    tenant_column: utility_tenant_id
+    group_columns: [asset_type, leak_risk_level]
+    fields: [node_id, node_name, asset_type, leak_risk_level, pressure_mpa, invert_elev_85_m]
+
+  - layer_id: dma_leakage_zones
+    title: DMA Pressure & Leakage Metering Zones
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: api_ro.v_dma_zones_subdivided
+    postgis_view: api_ro.v_dma_zones_subdivided
+    postgis_subdivided_view: api_ro.v_dma_zones_subdivided
+    crs: EPSG:4326
+    bbox_wgs84: [116.1, 39.7, 116.8, 40.2]
+    recommended_h3_res: 8
+    geometry_type: polygon
+    id_column: dma_id
+    name_column: dma_name
+    type_column: district
+    tenant_column: utility_tenant_id
+    group_columns: [district]
+    fields: [dma_id, dma_name, district]
