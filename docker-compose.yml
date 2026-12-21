@@ -1,0 +1,44 @@
+services:
+  postgis:
+    image: postgis/postgis:17-3.6-alpine
+    environment:
+      POSTGRES_DB: geodb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: change_me_in_production
+    volumes:
+      - ./sql/postgis_init_ro.sql:/docker-entrypoint-initdb.d/01_init_ro.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d geodb"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p0
+    depends_on:
+      postgis:
+        condition: service_healthy
+    volumes:
+      - ./config/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+    ports:
+      - "127.0.0.1:6432:6432"
+
+  geo-readonly-mcp:
+    build: .
+    depends_on:
+      - pgbouncer
+    read_only: true
+    tmpfs:
+      - /tmp/geo_mcp_spill:rw,noexec,nosuid,size=1g
+      - /tmp/geo_mcp_handles:rw,noexec,nosuid,size=256m
+    volumes:
+      - ./data/readonly:/app/data/readonly:ro
+    environment:
+      GEO_MCP_READONLY_DATA_DIR: /app/data/readonly
+      GEO_MCP_DUCKDB_PATH: /app/data/readonly/operational.duckdb
+      GEO_MCP_SPILL_DIR: /tmp/geo_mcp_spill
+      GEO_MCP_HANDLE_STORE_DIR: /tmp/geo_mcp_handles
+      GEO_MCP_POSTGIS_DSN: postgresql://geo_mcp_ro:change_me_in_production@pgbouncer:6432/geodb
+      GEO_MCP_OAUTH_REQUIRED: "true"
+    ports:
+      - "127.0.0.1:8080:8080"

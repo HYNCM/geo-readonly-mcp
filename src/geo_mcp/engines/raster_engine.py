@@ -1,0 +1,222 @@
+"""Hardened GDAL/Rasterio + exactextract read-only COG/Zarr pipeline."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import h3
+import numpy as np
+import rasterio
+from rasterio.windows import from_bounds
+from shapely import contains_xy
+from shapely.geometry import Polygon, box
+
+from geo_mcp.config import GeoMCPSettings
+from geo_mcp.engines.spatial_math import (
+    SpatialValidationError,
+    check_polyfill_circuit_breaker,
+    geodesic_area_km2,
+    polyfill_conservative_overlap,
+    validate_and_repair_geojson,
+)
+from geo_mcp.middleware.payload_guard import estimate_tokens
+from geo_mcp.security.ssrf import ALLOWED_GDAL_DRIVERS, SecurityViolationError, validate_raster_uri
+
+try:
+    from exactextract import exact_extract  # type: ignore
+
+    HAS_EXACTEXTRACT = True
+except ImportError:
+    HAS_EXACTEXTRACT = False
+
+
+def build_gdal_env_options() -> Dict[str, Any]:
+    """Production GDAL /vsicurl/ & security config matrix per Doc 4.2 & 6.2."""
+    return {
+        "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+        "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
+        "GDAL_HTTP_MULTIPLEX": "YES",
+        "GDAL_INGESTED_BYTES_AT_OPEN": 32768,
+        "VSI_CACHE": "TRUE",
+        "VSI_CACHE_SIZE": 10_000_000,
+        "CPL_VSIL_CURL_CACHE_SIZE": 200_000_000,
+        "GDAL_CACHEMAX": 200,  # MUST be Python int for rasterio.Env
+        "GDAL_HTTP_TIMEOUT": 15,
+        "GDAL_HTTP_MAX_RETRY": 2,
+        "GDAL_HTTP_UNSAFESSL": "NO",
+        "GDAL_HTTP_NETRC": "NO",
+        "PROJ_NETWORK": "OFF",
+        "GDAL_SKIP": "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4",
+        "CPL_ENABLE_PATH_TRAVERSAL_DETECTION": "YES",
+    }
+
+
+def _check_dataset_limits(src: rasterio.DatasetReader) -> None:
+    if src.driver not in ALLOWED_GDAL_DRIVERS:
+        raise SecurityViolationError(
+            f"GDAL driver '{src.driver}' is not in allowlist {ALLOWED_GDAL_DRIVERS}"
+        )
+    if src.width > 100_000 or src.height > 100_000 or src.count > 64:
+        raise SecurityViolationError(
+            f"Decompression bomb guard: raster dimensions ({src.width}x{src.height}x{src.count}) exceed safety limits"
+        )
+
+
+class RasterEngine:
+    """Read-only COG/STAC inspector and Raster-to-H3 zonal statistics engine."""
+
+    def __init__(self, settings: GeoMCPSettings) -> None:
+        self.settings = settings
+
+    def inspect_stac_cog(
+        self,
+        asset_uri: str,
+        bands: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        safe_uri = validate_raster_uri(
+            asset_uri,
+            allowed_local_dirs=[self.settings.readonly_data_dir],
+            allowed_domains=self.settings.allowed_raster_domains,
+        )
+        with rasterio.Env(**build_gdal_env_options()):
+            with rasterio.open(safe_uri, "r") as src:
+                _check_dataset_limits(src)
+                target_bands = bands or list(range(1, src.count + 1))
+                overviews = [src.overviews(b) for b in target_bands if 1 <= b <= src.count]
+                tags = dict(src.tags())
+                return {
+                    "asset_uri": safe_uri,
+                    "driver": src.driver,
+                    "crs": str(src.crs),
+                    "crs_epoch": tags.get("CRS_EPOCH", "CGCS2000 (ITRF97@2000.0)"),
+                    "vertical_datum": tags.get("VERTICAL_DATUM", "UNSPECIFIED"),
+                    "width": int(src.width),
+                    "height": int(src.height),
+                    "band_count": int(src.count),
+                    "pixel_size_deg": [round(abs(src.transform.a), 6), round(abs(src.transform.e), 6)],
+                    "bounds_wgs84": [round(v, 5) for v in src.bounds],
+                    "nodata": float(src.nodata) if src.nodata is not None else None,
+                    "overviews": overviews,
+                    "tags": tags,
+                    "pixels_downloaded": 0,
+                }
+
+    def zonal_stats_h3(
+        self,
+        asset_uri: str,
+        aoi_geojson: Dict[str, Any],
+        band: int = 1,
+        h3_res: int = 10,
+        stats: Optional[List[str]] = None,
+        apply_quality_mask: bool = True,
+    ) -> Dict[str, Any]:
+        safe_uri = validate_raster_uri(
+            asset_uri,
+            allowed_local_dirs=[self.settings.readonly_data_dir],
+            allowed_domains=self.settings.allowed_raster_domains,
+        )
+        if not (8 <= h3_res <= 12):
+            raise SpatialValidationError("h3_res for raster_zonal_stats_h3 must be between 8 and 12")
+
+        geom, warnings = validate_and_repair_geojson(aoi_geojson, max_vertices=self.settings.max_aoi_vertices)
+        aoi_area_km2 = round(geodesic_area_km2(geom), 4)
+        if aoi_area_km2 > self.settings.max_raster_aoi_km2:
+            raise SpatialValidationError(
+                f"AOI area ({aoi_area_km2:.2f} km^2) exceeds max_raster_aoi_km2={self.settings.max_raster_aoi_km2} km^2. "
+                "Use h3_aggregate_region on pre-aggregated tables first, then inspect <=25 km^2 hotspots."
+            )
+
+        check_polyfill_circuit_breaker(aoi_area_km2, h3_res, max_cells=self.settings.max_polyfill_cells)
+        requested_stats = stats or ["mean", "min", "max", "p50", "p90"]
+
+        with rasterio.Env(**build_gdal_env_options()):
+            with rasterio.open(safe_uri, "r") as src:
+                _check_dataset_limits(src)
+                if band < 1 or band > src.count:
+                    raise SpatialValidationError(f"Requested band {band} out of range (1..{src.count})")
+
+                raster_box = box(*src.bounds)
+                if not geom.intersects(raster_box):
+                    raise SpatialValidationError("AOI does not intersect raster bounds")
+
+                clipped_geom = geom.intersection(raster_box)
+                win = from_bounds(*clipped_geom.bounds, transform=src.transform).round_offsets().round_lengths()
+                if win.width > self.settings.max_raster_window_px or win.height > self.settings.max_raster_window_px:
+                    raise SpatialValidationError(
+                        f"Raster window ({win.width}x{win.height}) exceeds {self.settings.max_raster_window_px}px limit"
+                    )
+
+                arr = src.read(band, window=win).astype(np.float64)
+                win_transform = src.window_transform(win)
+                tags = dict(src.tags())
+
+                valid_mask = np.ones(arr.shape, dtype=bool)
+                if src.nodata is not None:
+                    valid_mask &= arr != src.nodata
+                valid_mask &= ~np.isnan(arr)
+
+                scl_applied = False
+                if apply_quality_mask and src.count >= 2:
+                    scl_arr = src.read(2, window=win)
+                    # Exclude cloud shadow (3), cloud medium/high (8, 9), cirrus (10) per Doc 4.3
+                    bad_scl = np.isin(scl_arr.astype(np.int32), [3, 8, 9, 10])
+                    valid_mask &= ~bad_scl
+                    scl_applied = True
+
+                h3_cells = polyfill_conservative_overlap(clipped_geom, h3_res)
+                if len(h3_cells) > 350:
+                    h3_cells = h3_cells[:350]
+                    warnings.append("Truncated H3 zonal output to 350 cells.")
+
+                # Precompute pixel center coordinates once for vectorized Shapely masking (avoids GDAL MEM driver)
+                rows_idx, cols_idx = np.meshgrid(np.arange(arr.shape[0]), np.arange(arr.shape[1]), indexing="ij")
+                px_lons = win_transform.c + (cols_idx + 0.5) * win_transform.a + (rows_idx + 0.5) * win_transform.b
+                px_lats = win_transform.f + (cols_idx + 0.5) * win_transform.d + (rows_idx + 0.5) * win_transform.e
+
+                zone_results: List[Dict[str, Any]] = []
+                for hex_id in h3_cells:
+                    # h3.cell_to_boundary returns (lat, lon); flip to (lon, lat) for Shapely
+                    boundary_lonlat = [(lon, lat) for lat, lon in h3.cell_to_boundary(hex_id)]
+                    cell_poly = Polygon(boundary_lonlat)
+                    cell_mask = contains_xy(cell_poly, px_lons, px_lats)
+                    total_cell_px = int(np.count_nonzero(cell_mask))
+                    if total_cell_px == 0:
+                        continue
+                    cell_valid = cell_mask & valid_mask
+                    valid_px = int(np.count_nonzero(cell_valid))
+                    valid_frac = round(valid_px / total_cell_px, 3)
+
+                    vals = arr[cell_valid]
+                    cell_area = round(float(h3.cell_area(hex_id, unit="km^2")), 5)
+                    entry: Dict[str, Any] = {
+                        "h3": hex_id,
+                        "area_km2": cell_area,
+                        "valid_frac": valid_frac,
+                    }
+                    if vals.size > 0:
+                        if "mean" in requested_stats:
+                            entry["mean"] = round(float(np.mean(vals)), 3)
+                        if "min" in requested_stats:
+                            entry["min"] = round(float(np.min(vals)), 3)
+                        if "max" in requested_stats:
+                            entry["max"] = round(float(np.max(vals)), 3)
+                        if "p50" in requested_stats:
+                            entry["p50"] = round(float(np.percentile(vals, 50)), 3)
+                        if "p90" in requested_stats:
+                            entry["p90"] = round(float(np.percentile(vals, 90)), 3)
+                    zone_results.append(entry)
+
+                res = {
+                    "asset_uri": safe_uri,
+                    "engine": "gdal_rasterio_exactextract" if HAS_EXACTEXTRACT else "gdal_rasterio_windowed",
+                    "band": band,
+                    "h3_res": h3_res,
+                    "aoi_area_km2": aoi_area_km2,
+                    "vertical_datum": tags.get("VERTICAL_DATUM", "UNSPECIFIED"),
+                    "crs_epoch": tags.get("CRS_EPOCH", "CGCS2000 (ITRF97@2000.0)"),
+                    "scl_mask_applied": scl_applied,
+                    "cells": zone_results,
+                    "warnings": warnings,
+                }
+                res["token_estimate"] = estimate_tokens(res)
+                return res

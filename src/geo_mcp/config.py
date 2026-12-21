@@ -1,0 +1,56 @@
+"""Configuration settings for the Lightweight Read-Only Spatial MCP Server."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+class GeoMCPSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="GEO_MCP_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    readonly_data_dir: Path = Field(default=_PROJECT_ROOT / "data" / "readonly")
+    duckdb_path: Path = Field(default=_PROJECT_ROOT / "data" / "readonly" / "operational.duckdb")
+    duckdb_extension_dir: Path = Field(default=_PROJECT_ROOT / ".duckdb_extensions")
+    spill_dir: Path = Field(default=Path("/tmp/geo_mcp_spill"))
+    handle_store_dir: Path = Field(default=Path("/tmp/geo_mcp_handles"))
+
+    # Optional PostGIS 3.6 read-only replica DSN
+    postgis_dsn: Optional[str] = Field(default=None)
+
+    # Security & SSRF
+    allowed_raster_domains: List[str] = Field(
+        default_factory=lambda: ["data.example.org", "stac.example.org"]
+    )
+    allowed_hosts: List[str] = Field(
+        default_factory=lambda: ["127.0.0.1", "localhost", "127.0.0.1:8080", "localhost:8080"]
+    )
+    allowed_origins: List[str] = Field(
+        default_factory=lambda: ["http://127.0.0.1", "http://localhost", "https://claude.ai"]
+    )
+
+    # OAuth 2.1 Resource Server (HTTP mode)
+    oauth_required: bool = Field(default=False)
+    oauth_issuer: str = Field(default="https://auth.example.com")
+    oauth_audience: str = Field(default="https://geo-mcp.example.com/mcp")
+    oauth_jwks_secret: str = Field(default="dev-only-replace-in-production-32bytes")
+    oauth_max_ttl_seconds: int = Field(default=3600)
+
+    # Guardrails & Budgets
+    max_response_bytes: int = Field(default=100_000)
+    max_polyfill_cells: int = Field(default=50_000)
+    max_aoi_vertices: int = Field(default=2_000)
+    max_raster_aoi_km2: float = Field(default=25.0)
+    max_raster_window_px: int = Field(default=4096)
+    default_min_k: int = Field(default=5)
+    handle_ttl_seconds: int = Field(default=1800)
+    protocol_version: str = Field(default="2026-07-28")

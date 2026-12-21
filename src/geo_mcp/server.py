@@ -1,0 +1,391 @@
+"""Lightweight Read-Only Spatial MCP Server (FastMCP 4.x + MCP 2026-07-28)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from contextvars import ContextVar
+from typing import Any, Dict, List, Literal, Optional
+
+import uvicorn
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware.response_limiting import ResponseLimitingMiddleware
+from mcp.types import ToolAnnotations
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from geo_mcp.config import GeoMCPSettings
+from geo_mcp.engines.duckdb_engine import DuckDBEngine
+from geo_mcp.engines.handle_store import HandleNotFoundError, HandleStore
+from geo_mcp.engines.postgis_engine import PostGISEngine
+from geo_mcp.engines.raster_engine import RasterEngine
+from geo_mcp.engines.spatial_math import SpatialValidationError
+from geo_mcp.middleware.payload_guard import PayloadBudgetExceededError, enforce_response_budget, estimate_tokens
+from geo_mcp.middleware.telemetry import trace_mcp_tool
+from geo_mcp.models import BBoxWGS84
+from geo_mcp.security.auth import (
+    AuthError,
+    HeaderMismatchError,
+    HostOriginError,
+    OAuth2ResourceServer,
+    check_mcp_protocol_headers,
+    validate_host_origin,
+)
+from geo_mcp.security.ssrf import SecurityViolationError
+
+# CRITICAL: stdio transport requires stdout to carry ONLY valid JSON-RPC frames.
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("geo_mcp.server")
+
+_CURRENT_TENANT: ContextVar[Optional[str]] = ContextVar("current_tenant", default=None)
+
+READONLY_ANNOTATIONS = ToolAnnotations(
+    readOnlyHint=True,
+    destructiveHint=False,
+    idempotentHint=True,
+    openWorldHint=False,
+)
+
+
+class ServerContext:
+    """Holds initialized engines and security components."""
+
+    def __init__(self, settings: GeoMCPSettings) -> None:
+        self.settings = settings
+        self.handle_store = HandleStore(settings.handle_store_dir, ttl_seconds=settings.handle_ttl_seconds)
+        self.duckdb = DuckDBEngine(settings, self.handle_store)
+        self.postgis = PostGISEngine(settings.postgis_dsn) if settings.postgis_dsn else None
+        self.raster = RasterEngine(settings)
+        self.oauth = OAuth2ResourceServer(
+            issuer=settings.oauth_issuer,
+            audience=settings.oauth_audience,
+            jwks_secret=settings.oauth_jwks_secret,
+            max_ttl_seconds=settings.oauth_max_ttl_seconds,
+        )
+
+
+def create_server(settings: Optional[GeoMCPSettings] = None) -> tuple[FastMCP, ServerContext]:
+    cfg = settings or GeoMCPSettings()
+    ctx = ServerContext(cfg)
+
+    mcp = FastMCP(
+        name="geo-readonly-mcp",
+        instructions=(
+            "Read-only spatial MCP server for InSAR urban infrastructure monitoring. "
+            "All coordinates use EPSG:4326 (lon, lat) in CGCS2000 (ITRF97@2000.0). "
+            "Prefer H3 summaries or geo:// handles over raw geometry dumps."
+        ),
+    )
+    mcp.add_middleware(ResponseLimitingMiddleware(max_size=cfg.max_response_bytes))
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    def catalog_discover_layers(
+        keyword: Optional[str] = None,
+        bbox_wgs84: Optional[BBoxWGS84] = None,
+        source_type: Optional[Literal["vector", "lakehouse", "raster", "stac"]] = None,
+    ) -> Dict[str, Any]:
+        """Discover available read-only vector, GeoParquet, COG raster, and STAC layers with CRS/datum metadata."""
+        with trace_mcp_tool("catalog_discover_layers", engine="catalog", protocol_version=cfg.protocol_version) as span:
+            res = ctx.duckdb.discover_layers(keyword=keyword, bbox=bbox_wgs84, source_type=source_type)
+            size_b = enforce_response_budget(res, cfg.max_response_bytes)
+            span.set_attribute("geo.payload_bytes", size_b)
+            span.set_attribute("geo.rows_returned", res["total_matched"])
+            return res
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    async def vector_query_nearby(
+        layer: Literal["infrastructure_assets", "insar_ps_points"],
+        lon: float,
+        lat: float,
+        radius_m: float = 1500.0,
+        limit: int = 20,
+        include_geometry: bool = False,
+    ) -> Dict[str, Any]:
+        """Query nearby infrastructure assets or InSAR points in EPSG:4326 (lon, lat) using exact spheroidal distance (meters)."""
+        if not (-180.0 <= lon <= 180.0) or not (-90.0 <= lat <= 90.0):
+            raise ToolError(f"Coordinates out of range: lon={lon} (-180..180), lat={lat} (-90..90).")
+        if radius_m <= 0 or radius_m > 50_000:
+            raise ToolError("radius_m must be > 0 and <= 50,000 meters. Use h3_aggregate_region for regional queries.")
+        if limit < 1 or limit > 100:
+            raise ToolError("limit must be between 1 and 100.")
+
+        tenant_id = _CURRENT_TENANT.get()
+        use_pg = ctx.postgis is not None and layer == "infrastructure_assets"
+        engine_name = "postgis_3_6" if use_pg else "duckdb_locked"
+
+        with trace_mcp_tool("vector_query_nearby", engine=engine_name, protocol_version=cfg.protocol_version) as span:
+            try:
+                if use_pg and ctx.postgis is not None:
+                    res = await ctx.postgis.query_nearby(
+                        layer=layer,
+                        lon=lon,
+                        lat=lat,
+                        radius_m=radius_m,
+                        limit=limit,
+                        include_geometry=include_geometry,
+                        tenant_id=tenant_id,
+                    )
+                else:
+                    res = ctx.duckdb.query_nearby(
+                        layer=layer,
+                        lon=lon,
+                        lat=lat,
+                        radius_m=radius_m,
+                        limit=limit,
+                        include_geometry=include_geometry,
+                        tenant_id=tenant_id,
+                    )
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.payload_bytes", size_b)
+                span.set_attribute("geo.rows_returned", res["count"])
+                return res
+            except (SpatialValidationError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    async def vector_spatial_summary(
+        layer: Literal["infrastructure_assets", "insar_ps_points", "monitoring_zones"],
+        aoi_geojson: Dict[str, Any],
+        group_by_fields: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Compute grouped spatial statistics inside an EPSG:4326 GeoJSON Polygon/MultiPolygon and return a geo:// handle."""
+        tenant_id = _CURRENT_TENANT.get()
+        use_pg = ctx.postgis is not None and layer in {"infrastructure_assets", "monitoring_zones"}
+        engine_name = "postgis_3_6" if use_pg else "duckdb_geoparquet_hilbert"
+
+        with trace_mcp_tool("vector_spatial_summary", engine=engine_name, protocol_version=cfg.protocol_version) as span:
+            try:
+                if use_pg and ctx.postgis is not None:
+                    res = await ctx.postgis.spatial_summary(
+                        layer=layer,
+                        aoi_geojson=aoi_geojson,
+                        group_by_fields=group_by_fields,
+                        tenant_id=tenant_id,
+                    )
+                else:
+                    res = ctx.duckdb.spatial_summary(
+                        layer=layer,
+                        aoi_geojson=aoi_geojson,
+                        group_by_fields=group_by_fields,
+                        tenant_id=tenant_id,
+                    )
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.payload_bytes", size_b)
+                span.set_attribute("geo.rows_returned", res["total_matched"])
+                return res
+            except (SpatialValidationError, SecurityViolationError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    def h3_aggregate_region(
+        dataset: Literal["insar_ps_points"] = "insar_ps_points",
+        bbox_wgs84: Optional[BBoxWGS84] = None,
+        aoi_geojson: Optional[Dict[str, Any]] = None,
+        h3_res: Any = "auto",
+        min_k: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate InSAR velocity points into H3 hexagons with auto-resolution (50-350 cells), polyfill circuit breaker, and k-anonymity."""
+        tenant_id = _CURRENT_TENANT.get()
+        with trace_mcp_tool("h3_aggregate_region", engine="duckdb_h3_ubigint", protocol_version=cfg.protocol_version) as span:
+            try:
+                res = ctx.duckdb.h3_aggregate_region(
+                    dataset=dataset,
+                    bbox=bbox_wgs84,
+                    aoi_geojson=aoi_geojson,
+                    h3_res=h3_res,
+                    min_k=min_k,
+                    tenant_id=tenant_id,
+                )
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.h3_res", res["h3_res"])
+                span.set_attribute("geo.payload_bytes", size_b)
+                span.set_attribute("geo.rows_returned", res["returned_cells"])
+                return res
+            except (SpatialValidationError, SecurityViolationError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    def raster_inspect_stac_cog(
+        asset_uri: str,
+        bands: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Inspect Cloud Optimized GeoTIFF / STAC asset header metadata (CRS, datum, bands, overviews) with zero pixel downloads."""
+        with trace_mcp_tool("raster_inspect_stac_cog", engine="gdal_rasterio", protocol_version=cfg.protocol_version) as span:
+            try:
+                res = ctx.raster.inspect_stac_cog(asset_uri=asset_uri, bands=bands)
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.payload_bytes", size_b)
+                return res
+            except (SecurityViolationError, SpatialValidationError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    def raster_zonal_stats_h3(
+        asset_uri: str,
+        aoi_geojson: Dict[str, Any],
+        band: int = 1,
+        h3_res: int = 10,
+        stats: Optional[List[Literal["mean", "min", "max", "p50", "p90"]]] = None,
+        apply_quality_mask: bool = True,
+    ) -> Dict[str, Any]:
+        """Compute windowed Raster-to-H3 zonal statistics (AOI <= 25 km^2, H3 res 8-12) with SCL cloud/decorrelation masking."""
+        with trace_mcp_tool("raster_zonal_stats_h3", engine="gdal_rasterio_windowed", protocol_version=cfg.protocol_version) as span:
+            try:
+                res = ctx.raster.zonal_stats_h3(
+                    asset_uri=asset_uri,
+                    aoi_geojson=aoi_geojson,
+                    band=band,
+                    h3_res=h3_res,
+                    stats=list(stats) if stats else None,
+                    apply_quality_mask=apply_quality_mask,
+                )
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.h3_res", res["h3_res"])
+                span.set_attribute("geo.payload_bytes", size_b)
+                span.set_attribute("geo.rows_returned", len(res["cells"]))
+                return res
+            except (SecurityViolationError, SpatialValidationError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.tool(annotations=READONLY_ANNOTATIONS)
+    def resource_fetch_handle(
+        handle_id: str,
+        format: Literal["geojson_simplified", "json_records"] = "geojson_simplified",
+        offset: int = 0,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """Paginate results stored behind a geo://results/{handle_id} handle without flooding the LLM context."""
+        if limit < 1 or limit > 200:
+            raise ToolError("limit must be between 1 and 200.")
+        if offset < 0:
+            raise ToolError("offset must be >= 0.")
+
+        clean_id = handle_id.replace("geo://results/", "")
+        tenant_id = _CURRENT_TENANT.get()
+        with trace_mcp_tool("resource_fetch_handle", engine="handle_store", protocol_version=cfg.protocol_version) as span:
+            try:
+                res = ctx.handle_store.fetch(
+                    handle_id=clean_id,
+                    fmt=format,
+                    offset=offset,
+                    limit=limit,
+                    caller_tenant=tenant_id,
+                )
+                res["token_estimate"] = estimate_tokens(res)
+                size_b = enforce_response_budget(res, cfg.max_response_bytes)
+                span.set_attribute("geo.payload_bytes", size_b)
+                span.set_attribute("geo.rows_returned", res["returned_records"])
+                return res
+            except (HandleNotFoundError, PayloadBudgetExceededError) as exc:
+                raise ToolError(str(exc)) from exc
+
+    @mcp.resource("geo://results/{handle_id}")
+    def read_geo_handle_resource(handle_id: str) -> str:
+        """Read simplified GeoJSON FeatureCollection for a geo://results/{handle_id} handle."""
+        tenant_id = _CURRENT_TENANT.get()
+        data = ctx.handle_store.fetch(handle_id=handle_id, fmt="geojson_simplified", offset=0, limit=200, caller_tenant=tenant_id)
+        return json.dumps(data, ensure_ascii=False)
+
+    return mcp, ctx
+
+
+def create_http_app(settings: Optional[GeoMCPSettings] = None):
+    """Build hardened Starlette ASGI app with Host/Origin, OAuth 2.1, and MCP 2026-07-28 header checks."""
+    cfg = settings or GeoMCPSettings()
+    mcp, ctx = create_server(cfg)
+    app = mcp.http_app(path="/mcp", transport="streamable-http", stateless_http=True)
+
+    async def well_known_oauth(request: Request) -> JSONResponse:
+        return JSONResponse(ctx.oauth.protected_resource_metadata())
+
+    app.routes.insert(0, Route("/.well-known/oauth-protected-resource", well_known_oauth, methods=["GET"]))
+
+    class ZeroTrustMCPMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next):
+            # 1. Host & Origin validation (421 / 403)
+            try:
+                validate_host_origin(
+                    host=request.headers.get("host"),
+                    origin=request.headers.get("origin"),
+                    allowed_hosts=cfg.allowed_hosts,
+                    allowed_origins=cfg.allowed_origins,
+                )
+            except HostOriginError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+
+            if request.url.path == "/.well-known/oauth-protected-resource":
+                return await call_next(request)
+
+            # 2. OAuth 2.1 Resource Server Bearer validation
+            token_ctx = None
+            if cfg.oauth_required:
+                try:
+                    principal = ctx.oauth.verify_bearer_token(request.headers.get("authorization"))
+                    token_ctx = _CURRENT_TENANT.set(principal.tenant_id)
+                except AuthError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+
+            # 3. MCP 2026-07-28 header vs _meta.protocolVersion consistency (-32020)
+            if request.method == "POST" and request.url.path == "/mcp":
+                body = await request.body()
+                if body:
+                    try:
+                        rpc = json.loads(body)
+                        meta_ver = None
+                        if isinstance(rpc, dict):
+                            meta_ver = (rpc.get("params") or {}).get("_meta", {}).get("protocolVersion")
+                        check_mcp_protocol_headers(request.headers, meta_ver, expected_version=cfg.protocol_version)
+                    except HeaderMismatchError as exc:
+                        return JSONResponse(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": rpc.get("id") if isinstance(rpc, dict) else None,
+                                "error": {"code": HeaderMismatchError.code, "message": str(exc)},
+                            },
+                            status_code=400,
+                        )
+                    except json.JSONDecodeError:
+                        pass
+
+                    async def receive():
+                        return {"type": "http.request", "body": body, "more_body": False}
+
+                    request = Request(request.scope, receive)
+
+            try:
+                return await call_next(request)
+            finally:
+                if token_ctx is not None:
+                    _CURRENT_TENANT.reset(token_ctx)
+
+    app.add_middleware(ZeroTrustMCPMiddleware)
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Lightweight Read-Only Spatial MCP Server")
+    parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+
+    cfg = GeoMCPSettings()
+    if args.transport == "stdio":
+        mcp, _ = create_server(cfg)
+        mcp.run(transport="stdio", show_banner=False)
+    else:
+        app = create_http_app(cfg)
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

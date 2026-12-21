@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "geo-readonly-mcp": {
+      "command": "/path/to/geo-readonly-mcp/.venv/bin/python",
+      "args": [
+        "-m",
+        "geo_mcp.server",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "PROJ_NETWORK": "OFF",
+        "GDAL_SKIP": "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4"
+      }
+    }
+  }
+}
