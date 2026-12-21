@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from geo_mcp.catalog import load_layers_catalog
 from geo_mcp.engines.postgis_engine import PostGISEngine
 from geo_mcp.security.ssrf import SecurityViolationError
 
@@ -99,3 +100,117 @@ async def test_postgis_engine_uses_readonly_transaction_and_set_local():
             radius_m=1500.0,
             tenant_id=None,
         )
+
+
+async def test_postgis_engine_supports_custom_layers_yaml_views(tmp_path):
+    custom_yaml = tmp_path / "pg_layers.yaml"
+    custom_yaml.write_text(
+        """
+layers:
+  - layer_id: water_pipes
+    title: Municipal Water Pipes
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: custom_schema.v_water_pipes
+    crs: EPSG:4326
+    vertical_datum: EGM2008
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: point
+    id_column: pipe_id
+    name_column: pipe_name
+    type_column: material
+    value_column: pressure_bar
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [material]
+  - layer_id: flood_zones
+    title: Flood Zones
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: custom_schema.v_flood_zones
+    crs: EPSG:4326
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: polygon
+    id_column: zone_code
+    type_column: hazard_level
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [hazard_level]
+""",
+        encoding="utf-8",
+    )
+    catalog = load_layers_catalog(custom_yaml, tmp_path)
+    executed_stmts = []
+
+    class FakeTx:
+        def __init__(self, readonly=False):
+            self.readonly = readonly
+
+        async def __aenter__(self):
+            assert self.readonly is True
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeConn:
+        def transaction(self, readonly=False):
+            return FakeTx(readonly=readonly)
+
+        async def execute(self, sql, *args):
+            executed_stmts.append((sql, args))
+
+        async def fetch(self, sql, *args):
+            executed_stmts.append((sql, args))
+            if "custom_schema.v_water_pipes" in sql:
+                return [
+                    {
+                        "pipe_id": "PIPE_1",
+                        "pipe_name": "Main Line A",
+                        "material": "ductile_iron",
+                        "feat_risk": "normal",
+                        "distance_m": 42.5,
+                        "pressure_bar": 4.2,
+                        "feat_elev": None,
+                        "feat_vdatum": None,
+                        "lon": 116.65,
+                        "lat": 39.92,
+                        "geojson": None,
+                    }
+                ]
+            return [{"grp": "high", "cnt": 3}]
+
+    class FakeAcquire:
+        async def __aenter__(self):
+            return FakeConn()
+
+        async def __aexit__(self, *args):
+            pass
+
+    fake_pool = MagicMock()
+    fake_pool.acquire.return_value = FakeAcquire()
+
+    engine = PostGISEngine("postgresql://geo_mcp_ro:x@localhost:6432/geodb", pool=fake_pool, catalog=catalog)
+    nearby = await engine.query_nearby(
+        layer="water_pipes",
+        lon=116.65,
+        lat=39.92,
+        radius_m=1000.0,
+        tenant_id="tenant_water",
+    )
+    assert nearby["count"] == 1
+    assert nearby["features"][0]["id"] == "PIPE_1"
+    assert nearby["features"][0]["vertical_datum"] == "EGM2008"
+    assert any("custom_schema.v_water_pipes" in s[0] and "geom::geography" in s[0] for s in executed_stmts)
+    assert any("app.current_tenant" in s[0] and s[1] == ("tenant_water",) for s in executed_stmts)
+
+    aoi = {
+        "type": "Polygon",
+        "coordinates": [[[116.64, 39.91], [116.66, 39.91], [116.66, 39.93], [116.64, 39.93], [116.64, 39.91]]],
+    }
+    summary = await engine.spatial_summary(
+        layer="flood_zones",
+        aoi_geojson=aoi,
+        tenant_id="tenant_water",
+    )
+    assert summary["total_matched"] == 3
+    assert any("custom_schema.v_flood_zones" in s[0] and "COUNT(DISTINCT zone_code)" in s[0] for s in executed_stmts)

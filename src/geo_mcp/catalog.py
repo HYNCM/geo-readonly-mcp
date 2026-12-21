@@ -58,6 +58,7 @@ class LayerConfig(BaseModel):
     lon_column: str = "lon"
     lat_column: str = "lat"
     geom_column: str = "geom"
+    geog_column: Optional[str] = None
     tenant_column: str = "tenant_id"
     group_columns: List[str] = Field(default_factory=list)
     h3_columns: Dict[int, str] = Field(default_factory=dict)
@@ -84,6 +85,7 @@ class LayerConfig(BaseModel):
         "lon_column",
         "lat_column",
         "geom_column",
+        "geog_column",
         "tenant_column",
     )
     @classmethod
@@ -126,6 +128,31 @@ class LayersCatalog:
             return list(self._layers.keys())
         return [lid for lid, cfg in self._layers.items() if cfg.source_type in source_types]
 
+    def has_backend(self, backend: str) -> bool:
+        return any(layer.backend == backend for layer in self._layers.values())
+
+    def local_data_dirs(self, backends: Optional[set[str]] = None) -> List[Path]:
+        target_backends = backends or {"geoparquet", "cog", "stac_catalog"}
+        dirs: List[Path] = []
+        seen: set[Path] = set()
+        for layer in self._layers.values():
+            if layer.backend not in target_backends:
+                continue
+            raw = (layer.uri_or_table or "").strip()
+            if not raw:
+                continue
+            lower = raw.lower()
+            if lower.startswith(("http://", "https://", "/vsicurl/", "s3://", "gs://")):
+                continue
+            candidate = Path(raw)
+            if ".." in candidate.parts:
+                continue
+            parent = candidate.expanduser().resolve(strict=False).parent
+            if parent not in seen:
+                seen.add(parent)
+                dirs.append(parent)
+        return dirs
+
     def get_layer(self, layer_id: str) -> LayerConfig:
         if layer_id not in self._layers:
             available = ", ".join(self._layers.keys())
@@ -151,7 +178,7 @@ def load_layers_catalog(config_path: Optional[Path], data_dir: Path) -> LayersCa
         if isinstance(item, dict) and isinstance(item.get("uri_or_table"), str):
             item = dict(item)
             item["uri_or_table"] = item["uri_or_table"].replace("${DATA_DIR}", data_dir_str)
-        if item.get("backend") == "duckdb_table":
+        if item.get("backend") in {"duckdb_table", "postgis_view"}:
             _validate_view(item.get("uri_or_table"), "uri_or_table")
         parsed.append(LayerConfig(**item))
 

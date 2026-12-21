@@ -63,8 +63,15 @@ class ServerContext:
         self.settings = settings
         self.handle_store = HandleStore(settings.handle_store_dir, ttl_seconds=settings.handle_ttl_seconds)
         self.duckdb = DuckDBEngine(settings, self.handle_store)
-        self.postgis = PostGISEngine(settings.postgis_dsn) if settings.postgis_dsn else None
-        self.raster = RasterEngine(settings)
+        self.postgis = (
+            PostGISEngine(settings.postgis_dsn, catalog=self.duckdb.catalog)
+            if settings.postgis_dsn
+            else None
+        )
+        self.raster = RasterEngine(
+            settings,
+            extra_allowed_dirs=self.duckdb.catalog.local_data_dirs({"cog", "stac_catalog"}),
+        )
         self.oauth = OAuth2ResourceServer(
             issuer=settings.oauth_issuer,
             audience=settings.oauth_audience,
@@ -140,7 +147,10 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
             lcfg = ctx.duckdb.catalog.get_layer(layer)
         except SpatialValidationError as exc:
             raise ToolError(str(exc)) from exc
-        use_pg = ctx.postgis is not None and lcfg.postgis_view is not None
+        is_pg_only = lcfg.backend == "postgis_view"
+        if is_pg_only and ctx.postgis is None:
+            raise ToolError(f"Layer '{layer}' uses backend 'postgis_view' but GEO_MCP_POSTGIS_DSN is not configured.")
+        use_pg = ctx.postgis is not None and (lcfg.postgis_view is not None or is_pg_only)
         engine_name = "postgis_3_6" if use_pg else "duckdb_locked"
 
         with trace_mcp_tool("vector_query_nearby", engine=engine_name, protocol_version=cfg.protocol_version) as span:
@@ -154,6 +164,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         limit=limit,
                         include_geometry=include_geometry,
                         tenant_id=tenant_id,
+                        layer_cfg=lcfg,
                     )
                 else:
                     res = ctx.duckdb.query_nearby(
@@ -186,7 +197,10 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
             lcfg = ctx.duckdb.catalog.get_layer(layer)
         except SpatialValidationError as exc:
             raise ToolError(str(exc)) from exc
-        use_pg = ctx.postgis is not None and lcfg.postgis_view is not None
+        is_pg_only = lcfg.backend == "postgis_view"
+        if is_pg_only and ctx.postgis is None:
+            raise ToolError(f"Layer '{layer}' uses backend 'postgis_view' but GEO_MCP_POSTGIS_DSN is not configured.")
+        use_pg = ctx.postgis is not None and (lcfg.postgis_view is not None or is_pg_only)
         engine_name = "postgis_3_6" if use_pg else "duckdb_geoparquet_hilbert"
 
         with trace_mcp_tool("vector_spatial_summary", engine=engine_name, protocol_version=cfg.protocol_version) as span:
@@ -197,6 +211,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         aoi_geojson=aoi_geojson,
                         group_by_fields=group_by_fields,
                         tenant_id=tenant_id,
+                        layer_cfg=lcfg,
                     )
                 else:
                     res = ctx.duckdb.spatial_summary(
@@ -408,13 +423,23 @@ def create_http_app(settings: Optional[GeoMCPSettings] = None):
     return app
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if raw_args and raw_args[0] == "init":
+        from geo_mcp.cli import run_init
+
+        sys.exit(run_init(raw_args[1:]))
+    if raw_args and raw_args[0] == "doctor":
+        from geo_mcp.cli import run_doctor
+
+        sys.exit(run_doctor(raw_args[1:]))
+
     parser = argparse.ArgumentParser(description="Lightweight Read-Only Spatial MCP Server")
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--config", default=None, help="Path to custom layers.yaml configuration file")
-    args = parser.parse_args()
+    args = parser.parse_args(raw_args)
 
     cfg = GeoMCPSettings()
     if args.config:

@@ -20,6 +20,7 @@ layers:
     lon_column: lon
     lat_column: lat
     geom_column: geom
+    geog_column: geog
     tenant_column: tenant_id
     group_columns: [asset_type, risk_level]
     h3_columns:
@@ -49,6 +50,7 @@ layers:
     name_column: zone_name
     type_column: district
     geom_column: geom
+    geog_column: geog
     tenant_column: tenant_id
     group_columns: [district]
     postgis_view: api_ro.v_monitoring_zones_subdivided
@@ -76,6 +78,7 @@ layers:
     lon_column: lon
     lat_column: lat
     geom_column: geom
+    geog_column: geog
     tenant_column: tenant_id
     group_columns: [observed_month]
     h3_columns:

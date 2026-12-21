@@ -63,12 +63,17 @@ class DuckDBEngine:
         self.settings = settings
         self.handle_store = handle_store
         self.catalog = catalog or load_layers_catalog(settings.layers_config, settings.readonly_data_dir)
+        allowed_dirs: List[Path] = [settings.readonly_data_dir]
+        for extra_dir in self.catalog.local_data_dirs({"geoparquet", "stac_catalog"}):
+            if extra_dir not in allowed_dirs:
+                allowed_dirs.append(extra_dir)
         self._lock = threading.Lock()
         self._sandbox = DuckDBSandbox(
             db_path=settings.duckdb_path,
-            allowed_dirs=[settings.readonly_data_dir],
+            allowed_dirs=allowed_dirs,
             spill_dir=settings.spill_dir,
             extension_dir=settings.duckdb_extension_dir,
+            allow_memory_fallback=not self.catalog.has_backend("duckdb_table"),
         )
         self._con: Optional[duckdb.DuckDBPyConnection] = None
 
@@ -123,7 +128,11 @@ class DuckDBEngine:
                 continue
 
             row_count: Optional[int] = None
-            if lcfg.backend in {"duckdb_table", "geoparquet"} and self.settings.duckdb_path.exists():
+            can_count = (
+                (lcfg.backend == "duckdb_table" and self.settings.duckdb_path.exists())
+                or (lcfg.backend == "geoparquet" and Path(lcfg.uri_or_table).exists())
+            )
+            if can_count:
                 try:
                     src = _source_clause(lcfg)
                     with self._lock:

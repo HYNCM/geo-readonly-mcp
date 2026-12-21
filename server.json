@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.hyncm/geo-readonly-mcp",
+  "title": "geo-readonly-mcp",
+  "description": "Lightweight read-only spatial MCP server (PostGIS / DuckDB 2.0 + H3 + GDAL/Rasterio)",
+  "repository": {
+    "url": "https://github.com/HYNCM/geo-readonly-mcp",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "geo-readonly-mcp",
+      "version": "0.2.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

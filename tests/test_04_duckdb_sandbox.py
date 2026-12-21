@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import shutil
+from pathlib import Path
+
 import duckdb
 import pytest
+
+from geo_mcp.config import GeoMCPSettings
 
 from geo_mcp.engines.duckdb_engine import DuckDBEngine
 from geo_mcp.engines.handle_store import HandleNotFoundError, HandleStore
@@ -81,5 +86,89 @@ def test_duckdb_and_handle_fail_closed_tenant_isolation_and_h3_res12(settings, t
         r12 = engine.h3_aggregate_region(aoi_geojson=aoi, h3_res=12, min_k=1, tenant_id="tenant_bj_metro")
         assert r12["h3_res"] == 12
         assert r12["returned_cells"] >= 1
+    finally:
+        engine.close()
+
+
+def test_duckdb_memory_fallback_without_operational_db_preserves_sandbox(settings, tmp_path):
+    ext_dir = tmp_path / "external_geo"
+    ext_dir.mkdir()
+    src_pq = settings.readonly_data_dir / "insar_ps_points.parquet"
+    dst_pq = ext_dir / "insar_ps_points.parquet"
+    shutil.copy2(src_pq, dst_pq)
+
+    custom_yaml = tmp_path / "ext_layers.yaml"
+    custom_yaml.write_text(
+        f"""
+layers:
+  - layer_id: ext_ps_points
+    title: External InSAR PS Points
+    source_type: lakehouse
+    backend: geoparquet
+    uri_or_table: "{dst_pq}"
+    crs: EPSG:4326
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: point
+    id_column: point_id
+    value_column: velocity_mm_yr
+    elevation_column: elevation_m
+    vertical_datum_column: vertical_datum
+    lon_column: lon
+    lat_column: lat
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [observed_month]
+    h3_columns:
+      9: h3_r9
+      11: h3_r11
+""",
+        encoding="utf-8",
+    )
+
+    mem_settings = GeoMCPSettings(
+        readonly_data_dir=tmp_path / "empty_readonly",
+        duckdb_path=tmp_path / "nonexistent.duckdb",
+        duckdb_extension_dir=settings.duckdb_extension_dir,
+        layers_config=custom_yaml,
+        spill_dir=tmp_path / "spill",
+        handle_store_dir=tmp_path / "handles",
+    )
+    engine = DuckDBEngine(mem_settings, HandleStore(mem_settings.handle_store_dir))
+    try:
+        cat = engine.discover_layers()
+        assert cat["total_matched"] == 1
+        assert cat["layers"][0]["row_count"] > 0
+
+        nearby = engine.query_nearby(
+            layer="ext_ps_points",
+            lon=116.65,
+            lat=39.92,
+            radius_m=5000.0,
+            tenant_id="tenant_bj_metro",
+        )
+        assert nearby["count"] >= 1
+
+        aoi = {
+            "type": "Polygon",
+            "coordinates": [[[116.645, 39.915], [116.655, 39.915], [116.655, 39.925], [116.645, 39.925], [116.645, 39.915]]],
+        }
+        agg = engine.h3_aggregate_region(
+            dataset="ext_ps_points",
+            aoi_geojson=aoi,
+            h3_res=9,
+            min_k=1,
+            tenant_id="tenant_bj_metro",
+        )
+        assert agg["returned_cells"] >= 1
+
+        con = engine.get_connection()
+        with pytest.raises(duckdb.Error):
+            con.execute("SET enable_external_access = true;")
+        with pytest.raises(duckdb.Error):
+            con.execute("SELECT * FROM read_csv('/etc/passwd');")
+        with pytest.raises(duckdb.Error):
+            con.execute("INSTALL httpfs;")
+        with pytest.raises(duckdb.Error):
+            con.execute("SELECT * FROM ST_Read('/etc/hosts');")
     finally:
         engine.close()

@@ -37,13 +37,14 @@ class DuckDBSandbox:
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: Optional[Path],
         allowed_dirs: Iterable[Path],
         spill_dir: Path,
         extension_dir: Optional[Path] = None,
         threads: int = 4,
         memory_limit: str = "2GB",
         max_temp_size: str = "1GB",
+        allow_memory_fallback: bool = True,
     ) -> None:
         self.db_path = db_path
         self.allowed_dirs = list(allowed_dirs)
@@ -52,17 +53,24 @@ class DuckDBSandbox:
         self.threads = threads
         self.memory_limit = memory_limit
         self.max_temp_size = max_temp_size
+        self.allow_memory_fallback = allow_memory_fallback
         self.has_h3_ext = False
 
     def connect_locked(self) -> duckdb.DuckDBPyConnection:
         self.spill_dir.mkdir(parents=True, exist_ok=True)
 
-        # Stage 0: Open persistent DB strictly in read_only mode
+        # Stage 0: Open persistent DB strictly in read_only mode, or fall back to locked :memory:
         cfg = {}
         if self.extension_dir and self.extension_dir.exists():
             cfg["extension_directory"] = str(self.extension_dir)
 
-        con = duckdb.connect(str(self.db_path), read_only=True, config=cfg)
+        if self.db_path is not None and self.db_path.exists():
+            con = duckdb.connect(str(self.db_path), read_only=True, config=cfg)
+        elif self.allow_memory_fallback:
+            # NOTE: DuckDB rejects read_only=True on :memory: connections.
+            con = duckdb.connect(":memory:", config=cfg)
+        else:
+            raise FileNotFoundError(f"DuckDB database not found: {self.db_path}")
 
         # Inspect available settings before locking
         available_settings = {
@@ -70,7 +78,14 @@ class DuckDBSandbox:
         }
 
         # Stage 1: Load ONLY pre-installed signed extensions before disabling community/autoload
-        con.execute("LOAD spatial;")
+        try:
+            con.execute("LOAD spatial;")
+        except duckdb.Error as exc:
+            raise RuntimeError(
+                "DuckDB 'spatial' extension is not installed or could not be loaded. "
+                "Run 'geo-readonly-mcp doctor' to inspect extension status, or pre-install via "
+                "python -c \"import duckdb; duckdb.connect().execute('INSTALL spatial;')\"."
+            ) from exc
         try:
             con.execute("LOAD h3;")
             self.has_h3_ext = True
@@ -105,7 +120,7 @@ class DuckDBSandbox:
                 if candidate not in dir_entries:
                     dir_entries.append(candidate)
 
-        quoted_dirs = ", ".join(f"'{p}'" for p in dir_entries)
+        quoted_dirs = ", ".join(f"'{p.replace(chr(39), chr(39) * 2)}'" for p in dir_entries)
         if "allowed_directories" in available_settings:
             con.execute(f"SET allowed_directories = [{quoted_dirs}];")
 

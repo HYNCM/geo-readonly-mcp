@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->
+
 # geo-readonly-mcp
 
 English | [简体中文](README.zh-CN.md)
@@ -47,6 +49,10 @@ flowchart LR
 
 ```bash
 pip install geo-readonly-mcp
+# Auto-generate layers.yaml from your local GeoParquet / COG / STAC folder:
+geo-readonly-mcp init --data-dir /path/to/spatial_data
+# Verify environment, extensions, and GDAL hardening:
+geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 # Or run directly with uvx:
 uvx geo-readonly-mcp --config /path/to/layers.yaml --transport stdio
 ```

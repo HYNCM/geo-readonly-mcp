@@ -1,12 +1,14 @@
-"""Production PostGIS 3.6 read-only adapter (PgBouncer-safe SET LOCAL + RLS + GEOGRAPHY)."""
+"""Config-driven PostGIS 3.6+ read-only adapter (PgBouncer-safe SET LOCAL + RLS + GEOGRAPHY)."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import asyncpg
 
+from geo_mcp.catalog import LayerConfig, LayersCatalog, _validate_view, load_layers_catalog
 from geo_mcp.engines.spatial_math import (
     SpatialValidationError,
     geodesic_area_km2,
@@ -17,11 +19,35 @@ from geo_mcp.security.ssrf import SecurityViolationError
 
 
 class PostGISEngine:
-    """Async read-only PostGIS 3.6 adapter with PgBouncer transaction-pooling safety."""
+    """Async read-only PostGIS adapter with PgBouncer transaction-pooling safety."""
 
-    def __init__(self, dsn: str, pool: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        dsn: str,
+        pool: Optional[Any] = None,
+        catalog: Optional[LayersCatalog] = None,
+    ) -> None:
         self.dsn = dsn
         self._pool = pool
+        self.catalog = catalog or load_layers_catalog(None, Path("."))
+
+    def _resolve_layer(self, layer: str, layer_cfg: Optional[LayerConfig]) -> LayerConfig:
+        return layer_cfg if layer_cfg is not None else self.catalog.get_layer(layer)
+
+    @staticmethod
+    def _resolve_view(lcfg: LayerConfig, prefer_subdivided: bool = False) -> str:
+        fallback_view = lcfg.uri_or_table if lcfg.backend == "postgis_view" else None
+        candidates = (
+            [lcfg.postgis_subdivided_view, lcfg.postgis_view, fallback_view]
+            if prefer_subdivided
+            else [lcfg.postgis_view, fallback_view]
+        )
+        view = next((c for c in candidates if c), None)
+        if not view:
+            raise SpatialValidationError(f"Layer '{lcfg.layer_id}' has no PostGIS view configured")
+        validated = _validate_view(view, "postgis_view")
+        assert validated is not None
+        return validated
 
     async def get_pool(self) -> Any:
         if self._pool is None:
@@ -48,29 +74,46 @@ class PostGISEngine:
         limit: int = 20,
         include_geometry: bool = False,
         tenant_id: Optional[str] = None,
+        layer_cfg: Optional[LayerConfig] = None,
     ) -> Dict[str, Any]:
         if not tenant_id:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
-        if layer != "infrastructure_assets":
-            raise SpatialValidationError(f"PostGIS operational layer '{layer}' not allowlisted")
 
-        geom_col = "ST_AsGeoJSON(geom, 5)::jsonb AS geojson" if include_geometry else "NULL::jsonb AS geojson"
+        lcfg = self._resolve_layer(layer, layer_cfg)
+        if lcfg.geometry_type != "point":
+            raise SpatialValidationError(
+                f"Layer '{layer}' has geometry_type='{lcfg.geometry_type}' and does not support point-radius nearby query."
+            )
+        view_name = self._resolve_view(lcfg, prefer_subdivided=False)
+
+        geog_expr = lcfg.geog_column if lcfg.geog_column else f"({lcfg.geom_column}::geography)"
+        name_sel = lcfg.name_column if lcfg.name_column else "NULL::text AS name"
+        type_sel = lcfg.type_column if lcfg.type_column else "NULL::text AS feat_type"
+        risk_sel = lcfg.risk_column if lcfg.risk_column else "'normal'::text AS feat_risk"
+        val_sel = lcfg.value_column if lcfg.value_column else "NULL::double precision AS feat_val"
+        elev_sel = lcfg.elevation_column if lcfg.elevation_column else "NULL::double precision AS feat_elev"
+        vdatum_sel = lcfg.vertical_datum_column if lcfg.vertical_datum_column else "NULL::text AS feat_vdatum"
+        geom_col = (
+            f"ST_AsGeoJSON({lcfg.geom_column}, 5)::jsonb AS geojson"
+            if include_geometry
+            else "NULL::jsonb AS geojson"
+        )
         sql = f"""
             SELECT
-                asset_id,
-                name,
-                asset_type,
-                risk_level,
-                ROUND(ST_Distance(geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::numeric, 2) AS distance_m,
-                latest_velocity_mm_yr,
-                elevation_m,
-                vertical_datum,
-                ROUND(ST_X(geom)::numeric, 5) AS lon,
-                ROUND(ST_Y(geom)::numeric, 5) AS lat,
+                {lcfg.id_column},
+                {name_sel},
+                {type_sel},
+                {risk_sel},
+                ROUND(ST_Distance({geog_expr}, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::numeric, 2) AS distance_m,
+                {val_sel},
+                {elev_sel},
+                {vdatum_sel},
+                ROUND(ST_X({lcfg.geom_column})::numeric, 5) AS lon,
+                ROUND(ST_Y({lcfg.geom_column})::numeric, 5) AS lat,
                 {geom_col}
-            FROM api_ro.v_infrastructure_assets
-            WHERE ST_DWithin(geog, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
-            ORDER BY geog <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
+            FROM {view_name}
+            WHERE ST_DWithin({geog_expr}, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
+            ORDER BY {geog_expr} <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
             LIMIT $4;
         """
 
@@ -83,29 +126,33 @@ class PostGISEngine:
 
         features = []
         for r in rows:
+            d = dict(r)
+            vel_raw = d.get(lcfg.value_column) if lcfg.value_column else d.get("feat_val")
+            elev_raw = d.get(lcfg.elevation_column) if lcfg.elevation_column else d.get("feat_elev")
+            vdatum_raw = d.get(lcfg.vertical_datum_column) if lcfg.vertical_datum_column else d.get("feat_vdatum")
             item: Dict[str, Any] = {
-                "id": r["asset_id"],
-                "name": r["name"],
-                "asset_type": r["asset_type"],
-                "risk_level": r["risk_level"],
-                "distance_m": float(r["distance_m"]),
-                "velocity_mm_yr": float(r["latest_velocity_mm_yr"]),
-                "elevation_m": float(r["elevation_m"]),
-                "vertical_datum": r["vertical_datum"],
-                "lon": float(r["lon"]),
-                "lat": float(r["lat"]),
+                "id": d.get(lcfg.id_column),
+                "name": d.get(lcfg.name_column) if lcfg.name_column else d.get("name"),
+                "asset_type": d.get(lcfg.type_column) if lcfg.type_column else (d.get("feat_type") or lcfg.layer_id),
+                "risk_level": d.get(lcfg.risk_column) if lcfg.risk_column else (d.get("feat_risk") or "normal"),
+                "distance_m": float(d["distance_m"]),
+                "velocity_mm_yr": float(vel_raw) if vel_raw is not None else None,
+                "elevation_m": float(elev_raw) if elev_raw is not None else None,
+                "vertical_datum": vdatum_raw if vdatum_raw is not None else (lcfg.vertical_datum or "UNSPECIFIED"),
+                "lon": float(d["lon"]),
+                "lat": float(d["lat"]),
             }
-            if include_geometry and r["geojson"] is not None:
-                gj = r["geojson"]
+            if include_geometry and d.get("geojson") is not None:
+                gj = d["geojson"]
                 item["geometry"] = json.loads(gj) if isinstance(gj, str) else gj
             features.append(item)
 
         res = {
             "layer": layer,
             "engine": "postgis_3_6",
-            "crs": "EPSG:4326",
-            "crs_epoch": "CGCS2000 (ITRF97@2000.0)",
-            "vertical_datum": "1985 National Height Datum (Qingdao)",
+            "crs": lcfg.crs,
+            "crs_epoch": lcfg.crs_epoch,
+            "vertical_datum": lcfg.vertical_datum or "UNSPECIFIED",
             "query_center": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "radius_m": radius_m,
             "count": len(features),
@@ -121,36 +168,56 @@ class PostGISEngine:
         aoi_geojson: Dict[str, Any],
         group_by_fields: Optional[List[str]] = None,
         tenant_id: Optional[str] = None,
+        layer_cfg: Optional[LayerConfig] = None,
     ) -> Dict[str, Any]:
         if not tenant_id:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
-        if layer not in {"infrastructure_assets", "monitoring_zones"}:
-            raise SpatialValidationError(f"PostGIS layer '{layer}' not allowlisted")
+
+        lcfg = self._resolve_layer(layer, layer_cfg)
+        view_name = self._resolve_view(lcfg, prefer_subdivided=(lcfg.geometry_type == "polygon"))
 
         geom, warnings = validate_and_repair_geojson(aoi_geojson)
         aoi_wkt = geom.wkt
         aoi_area_km2 = round(geodesic_area_km2(geom), 4)
         minx, miny, maxx, maxy = [round(v, 5) for v in geom.bounds]
 
-        if layer == "monitoring_zones":
-            # Uses ST_Subdivide(256) child table + DISTINCT zone_id deduplication per Doc 2.1
-            sql = """
-                SELECT district, COUNT(DISTINCT zone_id) AS cnt
-                FROM api_ro.v_monitoring_zones_subdivided
-                WHERE ST_Intersects(geom, ST_GeomFromText($1, 4326))
-                GROUP BY district
+        grp_col: Optional[str] = None
+        if group_by_fields:
+            for g in group_by_fields:
+                if g in lcfg.group_columns:
+                    grp_col = g
+                    break
+        if not grp_col:
+            if lcfg.group_columns:
+                grp_col = lcfg.group_columns[0]
+            elif lcfg.type_column:
+                grp_col = lcfg.type_column
+            else:
+                grp_col = "'all'"
+
+        if lcfg.geometry_type == "polygon":
+            sql = f"""
+                SELECT {grp_col} AS grp, COUNT(DISTINCT {lcfg.id_column}) AS cnt
+                FROM {view_name}
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326))
+                GROUP BY 1
                 ORDER BY cnt DESC;
             """
         else:
-            grp_col = "asset_type" if group_by_fields and "asset_type" in group_by_fields else "risk_level"
+            if lcfg.value_column:
+                val_agg = (
+                    f"ROUND(AVG({lcfg.value_column})::numeric, 2) AS mean_vel, "
+                    f"ROUND(MIN({lcfg.value_column})::numeric, 2) AS min_vel"
+                )
+            else:
+                val_agg = "NULL::numeric AS mean_vel, NULL::numeric AS min_vel"
             sql = f"""
                 SELECT
                     {grp_col} AS grp,
                     COUNT(*) AS cnt,
-                    ROUND(AVG(latest_velocity_mm_yr)::numeric, 2) AS mean_vel,
-                    ROUND(MIN(latest_velocity_mm_yr)::numeric, 2) AS min_vel
-                FROM api_ro.v_infrastructure_assets
-                WHERE ST_Intersects(geom, ST_GeomFromText($1, 4326))
+                    {val_agg}
+                FROM {view_name}
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326))
                 GROUP BY 1
                 ORDER BY cnt DESC;
             """

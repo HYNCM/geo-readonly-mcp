@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 # Enforce GDAL/PROJ hardening BEFORE importing rasterio so driver registration skips unsafe drivers
 os.environ.setdefault("PROJ_NETWORK", "OFF")
@@ -10,7 +11,7 @@ os.environ.setdefault("GDAL_SKIP", "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KML
 os.environ.setdefault("GDAL_DRIVER_PATH", "disable")
 os.environ.setdefault("CPL_ENABLE_PATH_TRAVERSAL_DETECTION", "YES")
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 import h3
 import numpy as np
@@ -86,14 +87,24 @@ def _check_dataset_limits(src: rasterio.DatasetReader) -> None:
 class RasterEngine:
     """Read-only COG/STAC inspector and Raster-to-H3 zonal statistics engine."""
 
-    def __init__(self, settings: GeoMCPSettings) -> None:
+    def __init__(
+        self,
+        settings: GeoMCPSettings,
+        extra_allowed_dirs: Optional[Iterable[Path]] = None,
+    ) -> None:
         self.settings = settings
+        allowed_dirs: List[Path] = [settings.readonly_data_dir]
+        if extra_allowed_dirs:
+            for d in extra_allowed_dirs:
+                if d not in allowed_dirs:
+                    allowed_dirs.append(d)
+        self._allowed_local_dirs = allowed_dirs
 
     def _validate_uri(self, asset_uri: str) -> str:
         is_remote = asset_uri.strip().lower().startswith(("https://", "http://", "/vsicurl/"))
         return validate_raster_uri(
             asset_uri,
-            allowed_local_dirs=[self.settings.readonly_data_dir],
+            allowed_local_dirs=self._allowed_local_dirs,
             allowed_domains=self.settings.allowed_raster_domains,
             allow_redirects=self.settings.allow_http_redirects,
             check_redirects=is_remote,
