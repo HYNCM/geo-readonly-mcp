@@ -6,17 +6,16 @@
 
 ## 1. 官方 MCP Registry（`registry.modelcontextprotocol.io`）
 
-> 前提：`v0.2.1` 已发布至 PyPI（`README.md` 包含 `mcp-name:` 校验行）。
+> **自动发布（已集成）**：`.github/workflows/release.yml` 已集成 `publish-mcp-registry` Job，每次推送 `v*` 标签或手动触发 `workflow_dispatch` 时，会先发布 PyPI，再通过 `github-oidc` 免密自动发布至官方 MCP Registry。
+
+如需在本机手动执行（推荐使用 Go 原生版，不依赖 Node）：
 
 ```bash
-# 1) 安装或直接用 npx 运行官方发布工具
-npx @modelcontextprotocol/publisher validate
-
-# 2) 使用 GitHub 账号 (HYNCM) 登录验证 io.github.HYNCM/* 命名空间
-npx @modelcontextprotocol/publisher login github
-
-# 3) 发布到官方 MCP Registry
-npx @modelcontextprotocol/publisher publish
+brew install mcp-publisher
+cd /path/to/geo-readonly-mcp
+mcp-publisher validate server.json
+mcp-publisher login github
+mcp-publisher publish
 ```
 
 ---
