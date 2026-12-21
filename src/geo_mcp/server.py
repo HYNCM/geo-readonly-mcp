@@ -99,9 +99,10 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
     mcp = FastMCP(
         name="geo-readonly-mcp",
         instructions=(
-            "Read-only spatial MCP server for InSAR urban infrastructure monitoring. "
-            "All coordinates use EPSG:4326 (lon, lat) in CGCS2000 (ITRF97@2000.0). "
-            "Prefer H3 summaries or geo:// handles over raw geometry dumps."
+            "Read-only geospatial MCP server for PostGIS, DuckDB, GeoParquet, H3, Cloud Optimized GeoTIFF (COG), "
+            "and STAC datasets configured via layers.yaml. All coordinates use EPSG:4326 (lon, lat) with explicit "
+            "vertical_datum metadata and WGS84 ellipsoidal math. Always start with catalog_discover_layers and "
+            "prefer H3 summaries or geo:// handles over raw geometry dumps."
         ),
     )
     mcp.add_middleware(ResponseLimitingMiddleware(max_size=cfg.max_response_bytes))

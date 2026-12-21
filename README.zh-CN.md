@@ -26,6 +26,11 @@
 | **空间精度与防呆** | 经纬度顺序反转、`EPSG:3857` 面积虚增、高分辨率 Polyfill OOM | 严格分离 `lon`/`lat` 字段、WGS84 椭球面量算（`pyproj.Geod`）、Polyfill 50,000 格熔断、空间 k-匿名 |
 | **接入自有数据** | 表名与路径硬编码在 Python 中 | **声明式 `layers.yaml`**，零代码接入 PostGIS 视图、Hilbert 排序 GeoParquet、COG 与 STAC 1.1 |
 
+### 适用场景与边界（Best For / When NOT to Use）
+
+- **最适合**：需要把 **PostGIS、DuckDB / GeoParquet、H3 六边形网格、COG 遥感栅格 / STAC** 安全接入 AI 助手的生产级**只读**空间分析场景——尤其适合对**防越权注入、多租户 RLS 隔离、测地线精度、防 GeoJSON Token 爆炸**有明确要求的团队。
+- **不适合**：需要对空间库执行**增删改写（`INSERT`/`UPDATE`/`DELETE`）**、开放任意自由 SQL、或操作桌面端 **QGIS GUI** 的场景。
+
 ---
 
 ## 架构概览
@@ -49,6 +54,10 @@ flowchart LR
 
 ```bash
 pip install geo-readonly-mcp
+# 从本地 GeoParquet / COG / STAC 目录自动生成 layers.yaml：
+geo-readonly-mcp init --data-dir /path/to/spatial_data
+# 一键体检（校验环境、DuckDB 扩展与 GDAL 安全加固）：
+geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 # 或使用 uvx 直接启动：
 uvx geo-readonly-mcp --config /path/to/layers.yaml --transport stdio
 ```

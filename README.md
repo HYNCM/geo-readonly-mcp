@@ -2,8 +2,6 @@
 
 # geo-readonly-mcp
 
-<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->
-
 English | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/HYNCM/geo-readonly-mcp/actions/workflows/ci.yml)
@@ -29,6 +27,11 @@ Instead of dumping raw SQL or megabyte GeoJSON polygons into an LLM's context wi
 | **Token & Payload Budget** | Raw 15-decimal GeoJSON polygons explode LLM context | **5-tier compression**: attribute-only default, 5-decimal truncation, topology-preserving simplify, H3 summaries (~50–350 cells), and `geo://results/{handle_id}` handles |
 | **Geodesy & H3 Guardrails** | Silent `(lat, lon)` swaps, `EPSG:3857` area distortion, OOM on high-res polyfill | Strict `lon`/`lat` fields, WGS84 ellipsoidal math (`pyproj.Geod`), polyfill circuit breaker (50,000 cells), spatial k-anonymity |
 | **Bring Your Own Data** | Hardcoded tables/paths in Python | **Declarative `layers.yaml`** supporting PostGIS views, Hilbert-sorted GeoParquet, COGs, and STAC 1.1 catalogs |
+
+### Best For / When NOT to Use
+
+- **Best for**: Production **read-only** GIS/geospatial AI assistants querying **PostGIS**, **DuckDB / GeoParquet**, **H3 hexagons**, and **Cloud Optimized GeoTIFFs (COG) / STAC** — especially when you need strict multi-tenant RLS, SSRF/prompt-injection defense, WGS84 geodesic accuracy, and bounded LLM token budgets.
+- **When NOT to use**: If you need **read-write** geometry editing (`INSERT`/`UPDATE`/`DELETE`), arbitrary ad-hoc SQL execution, or interactive desktop **QGIS GUI** automation.
 
 ---
 
