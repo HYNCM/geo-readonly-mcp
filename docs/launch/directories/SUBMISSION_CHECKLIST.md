@@ -1,6 +1,6 @@
 # MCP 目录上架执行清单（Submission Checklist）
 
-仓库已备齐 `server.json`、`smithery.yaml`、`glama.json`、`Dockerfile` 以及 `README.md` 中的 PyPI 归属校验标记 `<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->`。
+仓库已备齐 `server.json`、`smithery.yaml`、`glama.json`、`Dockerfile` 以及 `README.md` 中的 PyPI 归属校验标记 `<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->`。
 
 ---
 

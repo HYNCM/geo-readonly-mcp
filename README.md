@@ -1,8 +1,8 @@
-<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->
+<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->
 
 # geo-readonly-mcp
 
-<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->
+<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->
 
 English | [简体中文](README.zh-CN.md)
 

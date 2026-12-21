@@ -198,9 +198,9 @@ def test_cli_init_and_doctor_end_to_end(settings, tmp_path, capsys):
 
 def test_server_json_matches_registry_and_readme():
     server_json = json.loads((PROJECT_ROOT / "server.json").read_text(encoding="utf-8"))
-    assert server_json["name"] == "io.github.hyncm/geo-readonly-mcp"
+    assert server_json["name"] == "io.github.HYNCM/geo-readonly-mcp"
     assert server_json["packages"][0]["registryType"] == "pypi"
     assert server_json["packages"][0]["identifier"] == "geo-readonly-mcp"
 
     readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "<!-- mcp-name: io.github.hyncm/geo-readonly-mcp -->" in readme_text
+    assert "<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->" in readme_text
