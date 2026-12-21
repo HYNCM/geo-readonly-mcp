@@ -1,0 +1,158 @@
+"""Config-driven layers.yaml catalog loader with strict SQL identifier validation."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Dict, List, Literal, Optional
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+from geo_mcp.engines.spatial_math import SpatialValidationError
+
+_SAFE_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_SAFE_VIEW_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$")
+
+_DEFAULT_YAML = Path(__file__).resolve().parent / "default_layers.yaml"
+
+
+def _validate_ident(v: Optional[str], field_name: str) -> Optional[str]:
+    if v is None:
+        return None
+    if not _SAFE_IDENT_RE.match(v):
+        raise ValueError(f"Unsafe SQL identifier in '{field_name}': '{v}'")
+    return v
+
+
+def _validate_view(v: Optional[str], field_name: str) -> Optional[str]:
+    if v is None:
+        return None
+    if not _SAFE_VIEW_RE.match(v):
+        raise ValueError(f"Unsafe SQL view/table name in '{field_name}': '{v}'")
+    return v
+
+
+class LayerConfig(BaseModel):
+    layer_id: str
+    title: str
+    source_type: Literal["vector", "lakehouse", "raster", "stac"]
+    backend: Literal["duckdb_table", "geoparquet", "postgis_view", "cog", "stac_catalog"]
+    uri_or_table: str
+    crs: str = "EPSG:4326"
+    crs_epoch: str = "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: Optional[str] = None
+    bbox_wgs84: List[float] = Field(..., min_length=4, max_length=4)
+    recommended_h3_res: Optional[int] = Field(default=9, ge=3, le=12)
+    fields: List[str] = Field(default_factory=list)
+    geometry_type: Literal["point", "polygon", "raster"] = "point"
+
+    # Column mappings (strictly validated against SQL identifier regex)
+    id_column: str = "id"
+    name_column: Optional[str] = None
+    type_column: Optional[str] = None
+    risk_column: Optional[str] = None
+    value_column: Optional[str] = None
+    elevation_column: Optional[str] = None
+    vertical_datum_column: Optional[str] = None
+    lon_column: str = "lon"
+    lat_column: str = "lat"
+    geom_column: str = "geom"
+    tenant_column: str = "tenant_id"
+    group_columns: List[str] = Field(default_factory=list)
+    h3_columns: Dict[int, str] = Field(default_factory=dict)
+
+    # Optional PostGIS 3.6 views
+    postgis_view: Optional[str] = None
+    postgis_subdivided_view: Optional[str] = None
+
+    @field_validator("layer_id")
+    @classmethod
+    def check_layer_id(cls, v: str) -> str:
+        if not re.match(r"^[a-zA-Z0-9_:-]+$", v):
+            raise ValueError(f"Invalid layer_id '{v}'")
+        return v
+
+    @field_validator(
+        "id_column",
+        "name_column",
+        "type_column",
+        "risk_column",
+        "value_column",
+        "elevation_column",
+        "vertical_datum_column",
+        "lon_column",
+        "lat_column",
+        "geom_column",
+        "tenant_column",
+    )
+    @classmethod
+    def check_col_idents(cls, v: Optional[str], info) -> Optional[str]:
+        return _validate_ident(v, info.field_name)
+
+    @field_validator("group_columns")
+    @classmethod
+    def check_group_cols(cls, vals: List[str]) -> List[str]:
+        for v in vals:
+            _validate_ident(v, "group_columns")
+        return vals
+
+    @field_validator("h3_columns")
+    @classmethod
+    def check_h3_cols(cls, mapping: Dict[int, str]) -> Dict[int, str]:
+        for res, col in mapping.items():
+            if not (3 <= int(res) <= 12):
+                raise ValueError(f"Invalid H3 resolution {res} in h3_columns")
+            _validate_ident(col, f"h3_columns[{res}]")
+        return mapping
+
+    @field_validator("postgis_view", "postgis_subdivided_view")
+    @classmethod
+    def check_pg_views(cls, v: Optional[str], info) -> Optional[str]:
+        return _validate_view(v, info.field_name)
+
+
+class LayersCatalog:
+    """In-memory validated registry of configured spatial layers."""
+
+    def __init__(self, layers: List[LayerConfig]) -> None:
+        self._layers: Dict[str, LayerConfig] = {layer.layer_id: layer for layer in layers}
+
+    def list_layers(self) -> List[LayerConfig]:
+        return list(self._layers.values())
+
+    def list_layer_ids(self, source_types: Optional[set[str]] = None) -> List[str]:
+        if not source_types:
+            return list(self._layers.keys())
+        return [lid for lid, cfg in self._layers.items() if cfg.source_type in source_types]
+
+    def get_layer(self, layer_id: str) -> LayerConfig:
+        if layer_id not in self._layers:
+            available = ", ".join(self._layers.keys())
+            raise SpatialValidationError(
+                f"Unknown layer '{layer_id}'. Configured layers: [{available}]"
+            )
+        return self._layers[layer_id]
+
+
+def load_layers_catalog(config_path: Optional[Path], data_dir: Path) -> LayersCatalog:
+    target = config_path if config_path is not None else _DEFAULT_YAML
+    if not target.exists():
+        raise FileNotFoundError(f"Layers configuration file not found: {target}")
+
+    raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    raw_layers = raw.get("layers", [])
+    if not isinstance(raw_layers, list) or not raw_layers:
+        raise ValueError(f"'{target}' must define a non-empty 'layers' list")
+
+    data_dir_str = str(data_dir)
+    parsed: List[LayerConfig] = []
+    for item in raw_layers:
+        if isinstance(item, dict) and isinstance(item.get("uri_or_table"), str):
+            item = dict(item)
+            item["uri_or_table"] = item["uri_or_table"].replace("${DATA_DIR}", data_dir_str)
+        if item.get("backend") == "duckdb_table":
+            _validate_view(item.get("uri_or_table"), "uri_or_table")
+        parsed.append(LayerConfig(**item))
+
+    return LayersCatalog(parsed)

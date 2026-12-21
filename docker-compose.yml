@@ -23,22 +23,45 @@ services:
     ports:
       - "127.0.0.1:6432:6432"
 
+  seed-data:
+    build: .
+    user: "0:0"
+    depends_on:
+      postgis:
+        condition: service_healthy
+    volumes:
+      - readonly_data:/app/data/readonly
+    environment:
+      GEO_MCP_READONLY_DATA_DIR: /app/data/readonly
+      POSTGIS_ADMIN_DSN: postgresql://postgres:change_me_in_production@postgis:5432/geodb
+    entrypoint:
+      - /bin/sh
+      - -c
+      - "python /app/scripts/generate_sample_data.py && python /app/scripts/seed_postgis.py && chown -R 10001:10001 /app/data/readonly"
+
   geo-readonly-mcp:
     build: .
     depends_on:
-      - pgbouncer
+      pgbouncer:
+        condition: service_started
+      seed-data:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp/geo_mcp_spill:rw,noexec,nosuid,size=1g
       - /tmp/geo_mcp_handles:rw,noexec,nosuid,size=256m
     volumes:
-      - ./data/readonly:/app/data/readonly:ro
+      - readonly_data:/app/data/readonly:ro
     environment:
       GEO_MCP_READONLY_DATA_DIR: /app/data/readonly
       GEO_MCP_DUCKDB_PATH: /app/data/readonly/operational.duckdb
+      GEO_MCP_DUCKDB_EXTENSION_DIR: /opt/duckdb_extensions
       GEO_MCP_SPILL_DIR: /tmp/geo_mcp_spill
       GEO_MCP_HANDLE_STORE_DIR: /tmp/geo_mcp_handles
       GEO_MCP_POSTGIS_DSN: postgresql://geo_mcp_ro:change_me_in_production@pgbouncer:6432/geodb
       GEO_MCP_OAUTH_REQUIRED: "true"
     ports:
       - "127.0.0.1:8080:8080"
+
+volumes:
+  readonly_data:

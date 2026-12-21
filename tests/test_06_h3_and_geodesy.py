@@ -5,8 +5,8 @@ from __future__ import annotations
 import h3
 import pytest
 from pyproj import Transformer
+import shapely
 from shapely.geometry import box
-from shapely.ops import transform
 
 from geo_mcp.engines.spatial_math import (
     SpatialValidationError,
@@ -52,11 +52,12 @@ def test_spatial_k_anonymity_suppresses_sparse_cells():
 
 def test_geodesic_area_accuracy_vs_epsg3857_distortion():
     # Test at 30N, 40N, 45N: 0.1 deg x 0.1 deg square
-    to_3857 = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True).transform
+    to_3857 = Transformer.from_crs("EPSG:4326", "EPSG:3857", always_xy=True)
     for lat in (30.0, 40.0, 45.0):
         poly = box(116.0, lat, 116.1, lat + 0.1)
         area_geod = geodesic_area_km2(poly)
-        area_3857 = transform(to_3857, poly).area / 1_000_000.0
+        poly_3857 = shapely.transform(poly, lambda coords: list(zip(*to_3857.transform(coords[:, 0], coords[:, 1]))))
+        area_3857 = poly_3857.area / 1_000_000.0
         # EPSG:3857 inflates area by >30% at 30N and ~100% at 45N
         assert area_3857 > area_geod * 1.30
         # Geodesic area at 40N for 0.1x0.1 deg is ~94.9 km^2

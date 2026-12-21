@@ -13,6 +13,7 @@ from geo_mcp.engines.spatial_math import (
     validate_and_repair_geojson,
 )
 from geo_mcp.middleware.payload_guard import estimate_tokens
+from geo_mcp.security.ssrf import SecurityViolationError
 
 
 class PostGISEngine:
@@ -48,6 +49,8 @@ class PostGISEngine:
         include_geometry: bool = False,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if not tenant_id:
+            raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
         if layer != "infrastructure_assets":
             raise SpatialValidationError(f"PostGIS operational layer '{layer}' not allowlisted")
 
@@ -75,8 +78,7 @@ class PostGISEngine:
         async with pool.acquire() as conn:
             async with conn.transaction(readonly=True):
                 await conn.execute("SET LOCAL statement_timeout = '5s';")
-                if tenant_id:
-                    await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
+                await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
                 rows = await conn.fetch(sql, lon, lat, radius_m, limit)
 
         features = []
@@ -120,6 +122,8 @@ class PostGISEngine:
         group_by_fields: Optional[List[str]] = None,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if not tenant_id:
+            raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
         if layer not in {"infrastructure_assets", "monitoring_zones"}:
             raise SpatialValidationError(f"PostGIS layer '{layer}' not allowlisted")
 
@@ -155,8 +159,7 @@ class PostGISEngine:
         async with pool.acquire() as conn:
             async with conn.transaction(readonly=True):
                 await conn.execute("SET LOCAL statement_timeout = '5s';")
-                if tenant_id:
-                    await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
+                await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
                 rows = await conn.fetch(sql, aoi_wkt)
 
         groups = [dict(r) for r in rows]

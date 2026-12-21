@@ -81,6 +81,13 @@ async def test_30_golden_insar_qa_scenarios(settings):
             assert all(c["count"] >= 10 for c in r20["cells"])
             r21 = (await client.call_tool("h3_aggregate_region", {"aoi_geojson": TONGCHOU_AOI, "h3_res": 9})).data
             assert r21["cells"][0]["mean_velocity_mm_yr"] < -15.0
+            assert "p10_velocity_mm_yr" in r21["cells"][0]
+
+            # Verify res 8, 10, and 12 also work cleanly without error
+            r21_8 = (await client.call_tool("h3_aggregate_region", {"aoi_geojson": TONGCHOU_AOI, "h3_res": 8})).data
+            assert r21_8["h3_res"] == 8 and r21_8["returned_cells"] >= 1
+            r21_12 = (await client.call_tool("h3_aggregate_region", {"aoi_geojson": SMALL_RASTER_AOI, "h3_res": 12, "min_k": 1})).data
+            assert r21_12["h3_res"] == 12 and r21_12["returned_cells"] >= 1
 
             # 22-25: Raster inspect & zonal stats
             r22 = (await client.call_tool("raster_inspect_stac_cog", {"asset_uri": vel_cog})).data

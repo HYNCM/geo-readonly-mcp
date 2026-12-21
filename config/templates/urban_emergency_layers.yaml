@@ -1,0 +1,35 @@
+# Starter template: Urban Lifeline Emergency & Flood Risk Screening
+layers:
+  - layer_id: emergency_shelters
+    title: Urban Emergency Shelters & Hospitals
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: api_ro.v_emergency_shelters
+    postgis_view: api_ro.v_emergency_shelters
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.1, 39.7, 116.8, 40.2]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: facility_id
+    name_column: name
+    type_column: facility_type
+    risk_column: flood_risk_tier
+    value_column: capacity_persons
+    elevation_column: ground_elev_85_m
+    tenant_column: agency_tenant_id
+    group_columns: [facility_type, flood_risk_tier]
+    fields: [facility_id, name, facility_type, flood_risk_tier, capacity_persons, ground_elev_85_m]
+
+  - layer_id: flood_depth_cog
+    title: Hydrodynamic Flood Depth Simulation COG (1985 Normal Height)
+    source_type: raster
+    backend: cog
+    uri_or_table: "${DATA_DIR}/flood_depth_cog.tif"
+    crs: EPSG:4326
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.1, 39.7, 116.8, 40.2]
+    recommended_h3_res: 10
+    geometry_type: raster
+    fields: ["band_1:water_depth_m"]

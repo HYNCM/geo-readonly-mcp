@@ -6,8 +6,10 @@ import ipaddress
 import os
 import socket
 from pathlib import Path
-from typing import Iterable, List
-from urllib.parse import urlparse
+from typing import Iterable, List, Optional
+from urllib.parse import urljoin, urlparse
+
+import httpx
 
 
 class SecurityViolationError(ValueError):
@@ -83,16 +85,67 @@ def _check_local_file_header(path: Path) -> None:
         raise SecurityViolationError(f"Cannot read raster file '{path.name}': {exc}") from exc
 
     head_lower = head.lower()
-    if head_lower.startswith(b"<vrtdataset") or head_lower.startswith(b"<?xml") or b"<vrtrawrasterband" in head_lower or b"<gdaltileindex" in head_lower:
+    if (
+        head_lower.startswith(b"<vrtdataset")
+        or head_lower.startswith(b"<?xml")
+        or b"<vrtrawrasterband" in head_lower
+        or b"<gdaltileindex" in head_lower
+    ):
         raise SecurityViolationError(
             "Driver policy blocked: XML/VRT/GTI payload disguised as raster file is forbidden"
         )
+
+
+def validate_remote_redirects(
+    url: str,
+    allowed_domains: Iterable[str],
+    allow_redirects: bool = False,
+    max_hops: int = 3,
+    http_client: Optional[httpx.Client] = None,
+) -> str:
+    """Verify remote HTTPS URL does not redirect to forbidden internal IPs or untrusted domains."""
+    allowed_set = {d.lower() for d in allowed_domains}
+    current = url
+    own_client = http_client is None
+    client = http_client or httpx.Client(follow_redirects=False, timeout=5.0)
+    try:
+        for _ in range(max_hops + 1):
+            resp = client.head(current)
+            if resp.status_code not in {301, 302, 303, 307, 308}:
+                return current
+            if not allow_redirects:
+                raise SecurityViolationError(
+                    "SSRF blocked: HTTP redirects are disabled for remote raster URIs"
+                )
+            loc = resp.headers.get("location")
+            if not loc:
+                raise SecurityViolationError("SSRF blocked: redirect response missing Location header")
+            next_url = urljoin(current, loc)
+            parsed = urlparse(next_url)
+            if parsed.scheme.lower() != "https":
+                raise SecurityViolationError(
+                    f"SSRF blocked: redirect target uses non-HTTPS scheme '{parsed.scheme}'"
+                )
+            host = (parsed.hostname or "").lower()
+            if not host or host not in allowed_set:
+                raise SecurityViolationError(
+                    f"SSRF blocked: redirect target host '{host}' is not in allowed_raster_domains"
+                )
+            validate_dns_and_ip(host)
+            current = next_url
+        raise SecurityViolationError(f"SSRF blocked: exceeded max redirect hops ({max_hops})")
+    finally:
+        if own_client:
+            client.close()
 
 
 def validate_raster_uri(
     uri: str,
     allowed_local_dirs: Iterable[Path],
     allowed_domains: Iterable[str],
+    allow_redirects: bool = False,
+    check_redirects: bool = False,
+    http_client: Optional[httpx.Client] = None,
 ) -> str:
     """Validate a local path or HTTPS URL before passing to GDAL/Rasterio."""
     if not uri or not isinstance(uri, str):
@@ -122,11 +175,25 @@ def validate_raster_uri(
                 f"SSRF blocked: remote host '{host}' is not in allowed_raster_domains"
             )
         validate_dns_and_ip(host)
+        if check_redirects:
+            return validate_remote_redirects(
+                raw,
+                allowed_domains=allowed_set,
+                allow_redirects=allow_redirects,
+                http_client=http_client,
+            )
         return raw
 
     if lower.startswith("/vsicurl/"):
         inner = raw[len("/vsicurl/") :]
-        return validate_raster_uri(inner, allowed_local_dirs, allowed_domains)
+        return validate_raster_uri(
+            inner,
+            allowed_local_dirs,
+            allowed_domains,
+            allow_redirects=allow_redirects,
+            check_redirects=check_redirects,
+            http_client=http_client,
+        )
 
     # Local filesystem path
     candidate = Path(raw)

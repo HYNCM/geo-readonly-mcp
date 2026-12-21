@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from geo_mcp.engines.raster_engine import RasterEngine
-from geo_mcp.security.ssrf import SecurityViolationError
+from geo_mcp.engines.raster_engine import RasterEngine, build_gdal_env_options
+from geo_mcp.security.ssrf import SecurityViolationError, validate_remote_redirects
 from geo_mcp.server import create_server
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_gdal_ssrf_and_disguised_vrt_blocked(settings, tmp_path):
@@ -64,6 +71,7 @@ async def test_raster_inspect_and_zonal_stats_h3_with_guardrail(settings):
                 {"asset_uri": vel_cog, "aoi_geojson": small_aoi, "band": 1, "h3_res": 10},
             )
             zdata = zonal.data
+            assert zdata["engine"] == "gdal_rasterio_exactextract"
             assert zdata["scl_mask_applied"] is True
             assert len(zdata["cells"]) >= 1
             assert any(c["mean"] < -20.0 for c in zdata["cells"])
@@ -80,3 +88,42 @@ async def test_raster_inspect_and_zonal_stats_h3_with_guardrail(settings):
                 )
     finally:
         ctx.duckdb.close()
+
+
+def test_gdal_skip_effective_before_rasterio_import():
+    python_bin = str(PROJECT_ROOT / ".venv" / "bin" / "python")
+    code = (
+        "import geo_mcp, rasterio\n"
+        "with rasterio.Env() as env:\n"
+        "    drivers = env.drivers()\n"
+        "    assert 'GTiff' in drivers\n"
+        "    assert not any(d in drivers for d in ['VRT', 'MEM', 'PDF', 'HDF4']), drivers\n"
+    )
+    proc = subprocess.run([python_bin, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_ssrf_redirect_and_egress_proxy_guard(settings):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    transport = httpx.MockTransport(handler)
+    with httpx.Client(transport=transport, follow_redirects=False) as client:
+        with pytest.raises(SecurityViolationError, match="redirect"):
+            validate_remote_redirects(
+                "https://data.example.org/cog.tif",
+                allowed_domains=["data.example.org"],
+                allow_redirects=False,
+                http_client=client,
+            )
+        with pytest.raises(SecurityViolationError, match="SSRF"):
+            validate_remote_redirects(
+                "https://data.example.org/cog.tif",
+                allowed_domains=["data.example.org"],
+                allow_redirects=True,
+                http_client=client,
+            )
+
+    settings.raster_egress_proxy = "http://egress-proxy.internal:3128"
+    opts = build_gdal_env_options(settings)
+    assert opts["GDAL_HTTP_PROXY"] == "http://egress-proxy.internal:3128"

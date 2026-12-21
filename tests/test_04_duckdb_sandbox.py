@@ -6,7 +6,7 @@ import duckdb
 import pytest
 
 from geo_mcp.engines.duckdb_engine import DuckDBEngine
-from geo_mcp.engines.handle_store import HandleStore
+from geo_mcp.engines.handle_store import HandleNotFoundError, HandleStore
 from geo_mcp.security.duckdb_sandbox import assert_safe_sql_template
 from geo_mcp.security.ssrf import SecurityViolationError
 
@@ -49,5 +49,37 @@ def test_duckdb_query_plans_use_rtree_and_spatial_join(settings, tmp_path):
             "JOIN monitoring_zones z ON ST_Intersects(a.geom, z.geom)"
         )
         assert "Spatial Join" in plan_nm or "SPATIAL_JOIN" in plan_nm
+    finally:
+        engine.close()
+
+
+def test_duckdb_and_handle_fail_closed_tenant_isolation_and_h3_res12(settings, tmp_path):
+    store = HandleStore(tmp_path / "handles")
+    engine = DuckDBEngine(settings, store)
+    aoi = {
+        "type": "Polygon",
+        "coordinates": [[[116.645, 39.915], [116.655, 39.915], [116.655, 39.925], [116.645, 39.925], [116.645, 39.915]]],
+    }
+    try:
+        # Missing tenant_id must fail closed
+        with pytest.raises(SecurityViolationError, match="tenant_id"):
+            engine.h3_aggregate_region(aoi_geojson=aoi, h3_res=9, tenant_id=None)
+
+        # Tenant isolation on H3 & handles
+        r_metro = engine.h3_aggregate_region(aoi_geojson=aoi, h3_res=9, min_k=1, tenant_id="tenant_bj_metro")
+        r_water = engine.h3_aggregate_region(aoi_geojson=aoi, h3_res=9, min_k=1, tenant_id="tenant_bj_water")
+        assert r_metro["returned_cells"] > 0 and r_water["returned_cells"] > 0
+        assert sum(c["count"] for c in r_metro["cells"]) != sum(c["count"] for c in r_water["cells"])
+
+        hid = store.create_handle([{"id": "1"}], owner_tenant="tenant_bj_metro")
+        with pytest.raises(HandleNotFoundError):
+            store.fetch(hid, caller_tenant=None)
+        with pytest.raises(HandleNotFoundError):
+            store.fetch(hid, caller_tenant="tenant_bj_water")
+
+        # h3_res=12 must work without H3ResMismatchError
+        r12 = engine.h3_aggregate_region(aoi_geojson=aoi, h3_res=12, min_k=1, tenant_id="tenant_bj_metro")
+        assert r12["h3_res"] == 12
+        assert r12["returned_cells"] >= 1
     finally:
         engine.close()

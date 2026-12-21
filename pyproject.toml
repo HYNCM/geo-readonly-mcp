@@ -5,14 +5,29 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "geo-readonly-mcp"
 version = "0.1.0"
-description = "Lightweight Read-Only Spatial MCP Server (PostGIS / DuckDB + H3 + GDAL/Rasterio)"
+description = "Lightweight Read-Only Spatial MCP Server (PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/Rasterio)"
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
+authors = [
+    { name = "HYNCM" }
+]
+keywords = ["mcp", "gis", "postgis", "duckdb", "h3", "gdal", "rasterio", "insar", "geoparquet", "cog"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = [
-    "fastmcp>=2.0.0",
+    "fastmcp>=4.2.0,<5.0.0",
     "mcp>=1.2.0",
     "pydantic>=2.7.0",
     "pydantic-settings>=2.2.0",
-    "duckdb>=1.2.0",
+    "pyyaml>=6.0.0",
+    "duckdb>=2.0.0,<3.0.0",
     "h3>=4.1.0",
     "rasterio>=1.4.0",
     "shapely>=2.0.0",
@@ -28,16 +43,30 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+raster = [
+    "exactextract>=0.3.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    "build>=1.2.0",
+    "twine>=5.0.0",
+    "Pillow>=10.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/HYNCM/geo-readonly-mcp"
+Repository = "https://github.com/HYNCM/geo-readonly-mcp"
+Issues = "https://github.com/HYNCM/geo-readonly-mcp/issues"
 
 [project.scripts]
 geo-readonly-mcp = "geo_mcp.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+geo_mcp = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

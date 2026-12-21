@@ -81,6 +81,7 @@ def generate_all(output_dir: Path) -> None:
         h7 = h3.str_to_int(h3.latlng_to_cell(lat_i, lon_i, 7))
         h9 = h3.str_to_int(h3.latlng_to_cell(lat_i, lon_i, 9))
         h11 = h3.str_to_int(h3.latlng_to_cell(lat_i, lon_i, 11))
+        h12 = h3.str_to_int(h3.latlng_to_cell(lat_i, lon_i, 12))
         ps_rows.append(
             (
                 f"PS_{i:06d}",
@@ -96,6 +97,7 @@ def generate_all(output_dir: Path) -> None:
                 h7,
                 h9,
                 h11,
+                h12,
             )
         )
 
@@ -114,11 +116,12 @@ def generate_all(output_dir: Path) -> None:
             observed_month VARCHAR,
             h3_r7 UBIGINT,
             h3_r9 UBIGINT,
-            h3_r11 UBIGINT
+            h3_r11 UBIGINT,
+            h3_r12 UBIGINT
         );
         """
     )
-    con.executemany("INSERT INTO raw_ps_points VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ps_rows)
+    con.executemany("INSERT INTO raw_ps_points VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ps_rows)
 
     # Sort by ST_Hilbert with explicit bounds per Doc 2.2
     con.execute(
@@ -138,6 +141,7 @@ def generate_all(output_dir: Path) -> None:
             h3_r7,
             h3_r9,
             h3_r11,
+            h3_r12,
             {{'xmin': lon, 'ymin': lat, 'xmax': lon, 'ymax': lat}} AS bbox,
             ST_Point(lon, lat) AS geom
         FROM raw_ps_points

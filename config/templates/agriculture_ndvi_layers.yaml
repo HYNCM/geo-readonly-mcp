@@ -1,0 +1,32 @@
+# Starter template: Agricultural Index Insurance & NDVI Crop Phenology
+layers:
+  - layer_id: insured_farmland_parcels
+    title: Insured Farmland Parcels (PostGIS / DuckDB)
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: api_ro.v_insured_parcels
+    postgis_view: api_ro.v_insured_parcels
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [114.0, 34.0, 116.0, 36.0]
+    recommended_h3_res: 11
+    geometry_type: polygon
+    id_column: parcel_id
+    name_column: crop_type
+    type_column: county_name
+    tenant_column: insurer_tenant_id
+    group_columns: [crop_type, county_name]
+    fields: [parcel_id, crop_type, county_name, insured_area_mu]
+
+  - layer_id: sentinel2_ndvi_cog
+    title: Sentinel-2 L2A 10m NDVI + 20m SCL Cloud Mask COG
+    source_type: raster
+    backend: cog
+    uri_or_table: "https://data.example.org/sentinel2/ndvi_202610.tif"
+    crs: EPSG:4326
+    vertical_datum: "N/A"
+    bbox_wgs84: [114.0, 34.0, 116.0, 36.0]
+    recommended_h3_res: 11
+    geometry_type: raster
+    fields: ["band_1:ndvi", "band_2:scl_mask"]

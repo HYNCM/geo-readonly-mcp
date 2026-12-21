@@ -1,4 +1,4 @@
-"""Sandboxed DuckDB 2.0 Lakehouse & Operational fallback spatial engine."""
+"""Config-driven Sandboxed DuckDB 2.0 Lakehouse & Operational spatial engine."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import numpy as np
 from shapely import wkb
 from shapely.geometry import box
 
+from geo_mcp.catalog import LayerConfig, LayersCatalog, load_layers_catalog
 from geo_mcp.config import GeoMCPSettings
 from geo_mcp.engines.handle_store import HandleStore
 from geo_mcp.engines.spatial_math import (
@@ -23,21 +24,45 @@ from geo_mcp.engines.spatial_math import (
     geodesic_area_km2,
     geodesic_distance_m,
     h3_uint64_to_hex,
-    polyfill_conservative_overlap,
     select_h3_resolution,
     validate_and_repair_geojson,
 )
 from geo_mcp.middleware.payload_guard import estimate_tokens
 from geo_mcp.models import BBoxWGS84, LayerCatalogItem
 from geo_mcp.security.duckdb_sandbox import DuckDBSandbox, assert_safe_sql_template
+from geo_mcp.security.ssrf import SecurityViolationError
+
+
+def _require_tenant_id(tenant_id: Optional[str]) -> str:
+    if not tenant_id or not isinstance(tenant_id, str) or not tenant_id.strip():
+        raise SecurityViolationError(
+            "Missing tenant_id: DuckDB queries fail closed without an explicit tenant context"
+        )
+    return tenant_id.strip()
+
+
+def _source_clause(layer_cfg: LayerConfig) -> str:
+    if layer_cfg.backend == "geoparquet":
+        return f"read_parquet('{layer_cfg.uri_or_table}')"
+    if layer_cfg.backend == "duckdb_table":
+        return layer_cfg.uri_or_table
+    raise SpatialValidationError(
+        f"Layer '{layer_cfg.layer_id}' has backend '{layer_cfg.backend}', which is not a DuckDB vector/lakehouse source"
+    )
 
 
 class DuckDBEngine:
-    """Thread-safe locked DuckDB 2.0 spatial query engine."""
+    """Thread-safe locked DuckDB 2.0 spatial query engine driven by layers.yaml."""
 
-    def __init__(self, settings: GeoMCPSettings, handle_store: HandleStore) -> None:
+    def __init__(
+        self,
+        settings: GeoMCPSettings,
+        handle_store: HandleStore,
+        catalog: Optional[LayersCatalog] = None,
+    ) -> None:
         self.settings = settings
         self.handle_store = handle_store
+        self.catalog = catalog or load_layers_catalog(settings.layers_config, settings.readonly_data_dir)
         self._lock = threading.Lock()
         self._sandbox = DuckDBSandbox(
             db_path=settings.duckdb_path,
@@ -70,109 +95,69 @@ class DuckDBEngine:
         bbox: Optional[BBoxWGS84] = None,
         source_type: Optional[str] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
-            con = self.get_connection()
-            ps_cnt = con.execute("SELECT COUNT(*) FROM insar_ps_points").fetchone()[0]
-            asset_cnt = con.execute("SELECT COUNT(*) FROM infrastructure_assets").fetchone()[0]
-            zone_cnt = con.execute("SELECT COUNT(*) FROM monitoring_zones").fetchone()[0]
+        catalog_items: List[LayerCatalogItem] = []
 
-        data_dir = self.settings.readonly_data_dir
-        catalog: List[LayerCatalogItem] = [
-            LayerCatalogItem(
-                layer_id="infrastructure_assets",
-                title="Beijing Chaoyang-Tongzhou Infrastructure Assets",
-                source_type="vector",
-                engine="postgis_or_duckdb",
-                crs="EPSG:4326",
-                crs_epoch="CGCS2000 (ITRF97@2000.0)",
-                vertical_datum="1985 National Height Datum (Qingdao)",
-                row_count=int(asset_cnt),
-                recommended_h3_res=9,
-                bbox_wgs84=[116.35, 39.80, 116.75, 40.05],
-                fields=["asset_id", "name", "asset_type", "risk_level", "design_limit_mm_yr", "latest_velocity_mm_yr", "elevation_m"],
-                uri_or_table="infrastructure_assets",
-            ),
-            LayerCatalogItem(
-                layer_id="monitoring_zones",
-                title="InSAR Urban Subsidence Monitoring Zones",
-                source_type="vector",
-                engine="postgis_or_duckdb",
-                crs="EPSG:4326",
-                crs_epoch="CGCS2000 (ITRF97@2000.0)",
-                vertical_datum="1985 National Height Datum (Qingdao)",
-                row_count=int(zone_cnt),
-                recommended_h3_res=8,
-                bbox_wgs84=[116.35, 39.80, 116.75, 40.05],
-                fields=["zone_id", "zone_name", "district"],
-                uri_or_table="monitoring_zones",
-            ),
-            LayerCatalogItem(
-                layer_id="insar_ps_points",
-                title="Sentinel-1 IW InSAR PS/DS Velocity Points (2026-10)",
-                source_type="lakehouse",
-                engine="duckdb_geoparquet",
-                crs="EPSG:4326",
-                crs_epoch="CGCS2000 (ITRF97@2000.0)",
-                vertical_datum="1985 National Height Datum (Qingdao)",
-                row_count=int(ps_cnt),
-                recommended_h3_res=9,
-                bbox_wgs84=[116.35, 39.80, 116.75, 40.05],
-                fields=["point_id", "velocity_mm_yr", "coherence", "elevation_m", "observed_month", "h3_r7", "h3_r9", "h3_r11"],
-                uri_or_table=str(data_dir / "insar_ps_points.parquet"),
-            ),
-            LayerCatalogItem(
-                layer_id="insar_velocity_cog",
-                title="Sentinel-1 IW InSAR LOS Velocity COG + SCL Quality Mask",
-                source_type="raster",
-                engine="gdal_rasterio",
-                crs="EPSG:4326",
-                crs_epoch="CGCS2000 (ITRF97@2000.0)",
-                vertical_datum="LOS_RELATIVE",
-                recommended_h3_res=10,
-                bbox_wgs84=[116.35, 39.80, 116.75, 40.05],
-                fields=["band_1:los_velocity_mm_yr", "band_2:scl_quality_mask"],
-                uri_or_table=str(data_dir / "insar_velocity_cog.tif"),
-            ),
-            LayerCatalogItem(
-                layer_id="dem_egm2008_cog",
-                title="Regional DEM COG (1985 National Height Datum / EGM2008)",
-                source_type="raster",
-                engine="gdal_rasterio",
-                crs="EPSG:4326",
-                crs_epoch="CGCS2000 (ITRF97@2000.0)",
-                vertical_datum="1985 National Height Datum (Qingdao)",
-                recommended_h3_res=10,
-                bbox_wgs84=[116.35, 39.80, 116.75, 40.05],
-                fields=["band_1:elevation_m"],
-                uri_or_table=str(data_dir / "dem_egm2008_cog.tif"),
-            ),
-        ]
+        for lcfg in self.catalog.list_layers():
+            if lcfg.backend == "stac_catalog":
+                stac_path = Path(lcfg.uri_or_table)
+                if stac_path.exists():
+                    stac_data = json.loads(stac_path.read_text(encoding="utf-8"))
+                    for feat in stac_data.get("features", []):
+                        assets = feat.get("assets", {})
+                        first_asset = next(iter(assets.values()), {})
+                        catalog_items.append(
+                            LayerCatalogItem(
+                                layer_id=f"stac:{feat['id']}",
+                                title=f"STAC Item {feat['id']}",
+                                source_type="stac",
+                                engine="gdal_stac_cog",
+                                crs=lcfg.crs,
+                                crs_epoch=feat["properties"].get("crs_epoch", lcfg.crs_epoch),
+                                vertical_datum=feat["properties"].get("vertical_datum"),
+                                recommended_h3_res=lcfg.recommended_h3_res,
+                                bbox_wgs84=feat["bbox"],
+                                fields=[b["name"] for b in first_asset.get("bands", [])],
+                                uri_or_table=first_asset.get("href", ""),
+                            )
+                        )
+                continue
 
-        stac_path = data_dir / "stac_catalog.json"
-        if stac_path.exists():
-            stac_data = json.loads(stac_path.read_text(encoding="utf-8"))
-            for feat in stac_data.get("features", []):
-                assets = feat.get("assets", {})
-                first_asset = next(iter(assets.values()), {})
-                catalog.append(
-                    LayerCatalogItem(
-                        layer_id=f"stac:{feat['id']}",
-                        title=f"STAC Item {feat['id']}",
-                        source_type="stac",
-                        engine="gdal_stac_cog",
-                        crs="EPSG:4326",
-                        crs_epoch=feat["properties"].get("crs_epoch", "CGCS2000 (ITRF97@2000.0)"),
-                        vertical_datum=feat["properties"].get("vertical_datum"),
-                        recommended_h3_res=10,
-                        bbox_wgs84=feat["bbox"],
-                        fields=[b["name"] for b in first_asset.get("bands", [])],
-                        uri_or_table=first_asset.get("href", ""),
-                    )
+            row_count: Optional[int] = None
+            if lcfg.backend in {"duckdb_table", "geoparquet"} and self.settings.duckdb_path.exists():
+                try:
+                    src = _source_clause(lcfg)
+                    with self._lock:
+                        row_count = int(self.get_connection().execute(f"SELECT COUNT(*) FROM {src}").fetchone()[0])
+                except Exception:
+                    row_count = None
+
+            engine_label = {
+                "duckdb_table": "postgis_or_duckdb",
+                "geoparquet": "duckdb_geoparquet",
+                "postgis_view": "postgis_3_6",
+                "cog": "gdal_rasterio",
+            }.get(lcfg.backend, lcfg.backend)
+
+            catalog_items.append(
+                LayerCatalogItem(
+                    layer_id=lcfg.layer_id,
+                    title=lcfg.title,
+                    source_type=lcfg.source_type,
+                    engine=engine_label,
+                    crs=lcfg.crs,
+                    crs_epoch=lcfg.crs_epoch,
+                    vertical_datum=lcfg.vertical_datum,
+                    row_count=row_count,
+                    recommended_h3_res=lcfg.recommended_h3_res,
+                    bbox_wgs84=lcfg.bbox_wgs84,
+                    fields=lcfg.fields,
+                    uri_or_table=lcfg.uri_or_table,
                 )
+            )
 
         filtered = []
         kw = keyword.lower().strip() if keyword else None
-        for item in catalog:
+        for item in catalog_items:
             if source_type and item.source_type != source_type:
                 continue
             if kw and kw not in item.layer_id.lower() and kw not in item.title.lower() and not any(kw in f.lower() for f in item.fields):
@@ -204,38 +189,43 @@ class DuckDBEngine:
         include_geometry: bool = False,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if layer not in {"infrastructure_assets", "insar_ps_points"}:
+        lcfg = self.catalog.get_layer(layer)
+        if lcfg.geometry_type != "point":
             raise SpatialValidationError(
-                f"Layer '{layer}' does not support point-radius nearby query. Use 'infrastructure_assets' or 'insar_ps_points'."
+                f"Layer '{layer}' has geometry_type='{lcfg.geometry_type}' and does not support point-radius nearby query."
             )
+        resolved_tenant = _require_tenant_id(tenant_id)
+        src = _source_clause(lcfg)
 
-        # Conservative degree envelope pre-filter (~1 deg lat = 111.32 km)
         d_lat = (radius_m / 111_000.0) * 1.15
         cos_lat = max(0.2, abs(np.cos(np.radians(lat))))
         d_lon = (radius_m / (111_000.0 * cos_lat)) * 1.15
 
-        if layer == "infrastructure_assets":
-            sql = """
-                SELECT asset_id, name, asset_type, risk_level, latest_velocity_mm_yr, elevation_m, vertical_datum, lon, lat
-                FROM infrastructure_assets
-                WHERE lon BETWEEN ? AND ?
-                  AND lat BETWEEN ? AND ?
-                  AND (? IS NULL OR tenant_id = ?)
-            """
-        else:
-            sql = """
-                SELECT point_id, NULL AS name, 'insar_ps_point' AS asset_type,
-                       CASE WHEN velocity_mm_yr <= -25 THEN 'critical'
-                            WHEN velocity_mm_yr <= -15 THEN 'warning' ELSE 'normal' END AS risk_level,
-                       velocity_mm_yr, elevation_m, vertical_datum, lon, lat
-                FROM insar_ps_points
-                WHERE lon BETWEEN ? AND ?
-                  AND lat BETWEEN ? AND ?
-                  AND (? IS NULL OR tenant_id = ?)
-            """
+        name_sel = lcfg.name_column if lcfg.name_column else "NULL"
+        type_sel = lcfg.type_column if lcfg.type_column else f"'{lcfg.layer_id}'"
+        risk_sel = lcfg.risk_column if lcfg.risk_column else "'normal'"
+        val_sel = lcfg.value_column if lcfg.value_column else "NULL"
+        elev_sel = lcfg.elevation_column if lcfg.elevation_column else "NULL"
+        vdatum_sel = lcfg.vertical_datum_column if lcfg.vertical_datum_column else f"'{lcfg.vertical_datum or 'UNSPECIFIED'}'"
 
+        sql = f"""
+            SELECT
+                {lcfg.id_column},
+                {name_sel} AS feat_name,
+                {type_sel} AS feat_type,
+                {risk_sel} AS feat_risk,
+                {val_sel} AS feat_val,
+                {elev_sel} AS feat_elev,
+                {vdatum_sel} AS feat_vdatum,
+                {lcfg.lon_column},
+                {lcfg.lat_column}
+            FROM {src}
+            WHERE {lcfg.lon_column} BETWEEN ? AND ?
+              AND {lcfg.lat_column} BETWEEN ? AND ?
+              AND {lcfg.tenant_column} = ?
+        """
         assert_safe_sql_template(sql)
-        params = [lon - d_lon, lon + d_lon, lat - d_lat, lat + d_lat, tenant_id, tenant_id]
+        params = [lon - d_lon, lon + d_lon, lat - d_lat, lat + d_lat, resolved_tenant]
         with self._lock:
             rows = self.get_connection().execute(sql, params).fetchall()
 
@@ -268,9 +258,9 @@ class DuckDBEngine:
         result = {
             "layer": layer,
             "engine": "duckdb_locked",
-            "crs": "EPSG:4326",
-            "crs_epoch": "CGCS2000 (ITRF97@2000.0)",
-            "vertical_datum": "1985 National Height Datum (Qingdao)",
+            "crs": lcfg.crs,
+            "crs_epoch": lcfg.crs_epoch,
+            "vertical_datum": lcfg.vertical_datum or "UNSPECIFIED",
             "query_center": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "radius_m": radius_m,
             "count": len(matched),
@@ -287,41 +277,44 @@ class DuckDBEngine:
         group_by_fields: Optional[List[str]] = None,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if layer not in {"infrastructure_assets", "insar_ps_points", "monitoring_zones"}:
-            raise SpatialValidationError(f"Unknown vector layer '{layer}'")
+        lcfg = self.catalog.get_layer(layer)
+        resolved_tenant = _require_tenant_id(tenant_id)
+        src = _source_clause(lcfg)
 
         geom, warnings = validate_and_repair_geojson(aoi_geojson, max_vertices=self.settings.max_aoi_vertices)
         aoi_area_km2 = round(geodesic_area_km2(geom), 4)
         minx, miny, maxx, maxy = [round(v, 5) for v in geom.bounds]
         wkt_str = geom.wkt
 
-        if layer == "monitoring_zones":
-            sql = """
-                SELECT zone_id, zone_name, district, ST_AsWKB(geom) AS geom_wkb
-                FROM monitoring_zones
-                WHERE ST_Intersects(geom, ST_GeomFromText(?))
-                  AND (? IS NULL OR tenant_id = ?)
+        if lcfg.geometry_type == "polygon":
+            name_col = lcfg.name_column or lcfg.id_column
+            type_col = lcfg.type_column or "'all'"
+            sql = f"""
+                SELECT {lcfg.id_column}, {name_col}, {type_col}, ST_AsWKB({lcfg.geom_column}) AS geom_wkb
+                FROM {src}
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+                  AND {lcfg.tenant_column} = ?
             """
             assert_safe_sql_template(sql)
             with self._lock:
-                rows = self.get_connection().execute(sql, [wkt_str, tenant_id, tenant_id]).fetchall()
+                rows = self.get_connection().execute(sql, [wkt_str, resolved_tenant]).fetchall()
 
             records = []
-            district_counts: Dict[str, int] = {}
+            type_counts: Dict[str, int] = {}
             for r in rows:
                 g = wkb.loads(bytes(r[3]))
-                district_counts[r[2]] = district_counts.get(r[2], 0) + 1
+                type_counts[str(r[2])] = type_counts.get(str(r[2]), 0) + 1
                 records.append(
                     {
-                        "zone_id": r[0],
-                        "zone_name": r[1],
-                        "district": r[2],
+                        lcfg.id_column: r[0],
+                        "name": r[1],
+                        "group": r[2],
                         "area_km2": round(geodesic_area_km2(g), 4),
                         "geometry": compress_geometry_geojson(g, decimals=5, simplify_tolerance=0.0001),
                     }
                 )
-            groups = [{"district": k, "count": v} for k, v in sorted(district_counts.items())]
-            handle_id = self.handle_store.create_handle(records, owner_tenant=tenant_id) if records else None
+            groups = [{"group": k, "count": v} for k, v in sorted(type_counts.items())]
+            handle_id = self.handle_store.create_handle(records, owner_tenant=resolved_tenant) if records else None
             res = {
                 "layer": layer,
                 "engine": "duckdb_locked",
@@ -336,78 +329,51 @@ class DuckDBEngine:
             res["token_estimate"] = estimate_tokens(res)
             return res
 
-        # Point layers (infrastructure_assets / insar_ps_points) with Hilbert bbox pruning
-        parquet_path = (
-            self.settings.readonly_data_dir / "insar_ps_points.parquet"
-            if layer == "insar_ps_points"
-            else self.settings.readonly_data_dir / "infrastructure_assets.parquet"
-        )
-        allowed_groups = {"asset_type", "risk_level", "observed_month"}
+        # Point layer with Hilbert bbox pruning
         grp_col = None
         if group_by_fields:
             for g in group_by_fields:
-                if g in allowed_groups:
+                if g in lcfg.group_columns:
                     grp_col = g
                     break
+        grp_expr = grp_col if grp_col else (lcfg.group_columns[0] if lcfg.group_columns else "'all'")
+        val_col = lcfg.value_column or "0.0"
 
-        if layer == "insar_ps_points":
-            grp_expr = grp_col if grp_col in {"observed_month"} else "'all'"
-            sql = f"""
-                SELECT
-                    {grp_expr} AS grp,
-                    COUNT(*) AS cnt,
-                    ROUND(AVG(velocity_mm_yr), 2) AS mean_vel,
-                    ROUND(MIN(velocity_mm_yr), 2) AS min_vel,
-                    ROUND(QUANTILE_CONT(velocity_mm_yr, 0.10), 2) AS p90_subsidence
-                FROM read_parquet('{parquet_path}')
-                WHERE bbox.xmin <= ? AND bbox.xmax >= ?
-                  AND bbox.ymin <= ? AND bbox.ymax >= ?
-                  AND ST_Intersects(geom, ST_GeomFromText(?))
-                  AND (? IS NULL OR tenant_id = ?)
-                GROUP BY 1
-                ORDER BY cnt DESC
-            """
-            rec_sql = f"""
-                SELECT point_id, lon, lat, velocity_mm_yr, coherence, elevation_m, vertical_datum
-                FROM read_parquet('{parquet_path}')
-                WHERE bbox.xmin <= ? AND bbox.xmax >= ?
-                  AND bbox.ymin <= ? AND bbox.ymax >= ?
-                  AND ST_Intersects(geom, ST_GeomFromText(?))
-                  AND (? IS NULL OR tenant_id = ?)
-                ORDER BY velocity_mm_yr ASC
-                LIMIT 500
-            """
-        else:
-            grp_expr = grp_col if grp_col in {"asset_type", "risk_level"} else "risk_level"
-            sql = f"""
-                SELECT
-                    {grp_expr} AS grp,
-                    COUNT(*) AS cnt,
-                    ROUND(AVG(latest_velocity_mm_yr), 2) AS mean_vel,
-                    ROUND(MIN(latest_velocity_mm_yr), 2) AS min_vel,
-                    ROUND(QUANTILE_CONT(latest_velocity_mm_yr, 0.10), 2) AS p90_subsidence
-                FROM read_parquet('{parquet_path}')
-                WHERE bbox.xmin <= ? AND bbox.xmax >= ?
-                  AND bbox.ymin <= ? AND bbox.ymax >= ?
-                  AND ST_Intersects(geom, ST_GeomFromText(?))
-                  AND (? IS NULL OR tenant_id = ?)
-                GROUP BY 1
-                ORDER BY cnt DESC
-            """
-            rec_sql = f"""
-                SELECT asset_id, name, asset_type, risk_level, lon, lat, latest_velocity_mm_yr, elevation_m, vertical_datum
-                FROM read_parquet('{parquet_path}')
-                WHERE bbox.xmin <= ? AND bbox.xmax >= ?
-                  AND bbox.ymin <= ? AND bbox.ymax >= ?
-                  AND ST_Intersects(geom, ST_GeomFromText(?))
-                  AND (? IS NULL OR tenant_id = ?)
-                ORDER BY latest_velocity_mm_yr ASC
-                LIMIT 500
-            """
+        bbox_filter = (
+            f"bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
+            if lcfg.backend == "geoparquet"
+            else ""
+        )
 
+        sql = f"""
+            SELECT
+                {grp_expr} AS grp,
+                COUNT(*) AS cnt,
+                ROUND(AVG({val_col}), 2) AS mean_vel,
+                ROUND(MIN({val_col}), 2) AS min_vel,
+                ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_velocity
+            FROM {src}
+            WHERE {bbox_filter}
+              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+              AND {lcfg.tenant_column} = ?
+            GROUP BY 1
+            ORDER BY cnt DESC
+        """
+        elev_col = lcfg.elevation_column or "NULL"
+        vdatum_col = lcfg.vertical_datum_column or f"'{lcfg.vertical_datum or 'UNSPECIFIED'}'"
+        rec_sql = f"""
+            SELECT {lcfg.id_column}, {lcfg.lon_column}, {lcfg.lat_column}, {val_col}, {elev_col}, {vdatum_col}
+            FROM {src}
+            WHERE {bbox_filter}
+              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+              AND {lcfg.tenant_column} = ?
+            ORDER BY {val_col} ASC
+            LIMIT 500
+        """
         assert_safe_sql_template(sql)
         assert_safe_sql_template(rec_sql)
-        params = [maxx, minx, maxy, miny, wkt_str, tenant_id, tenant_id]
+
+        params: List[Any] = [maxx, minx, maxy, miny, wkt_str, resolved_tenant] if bbox_filter else [wkt_str, resolved_tenant]
         with self._lock:
             con = self.get_connection()
             grp_rows = con.execute(sql, params).fetchall()
@@ -419,45 +385,27 @@ class DuckDBEngine:
                 "count": int(r[1]),
                 "mean_velocity_mm_yr": float(r[2]) if r[2] is not None else None,
                 "min_velocity_mm_yr": float(r[3]) if r[3] is not None else None,
-                "p90_subsidence_mm_yr": float(r[4]) if r[4] is not None else None,
+                "p10_velocity_mm_yr": float(r[4]) if r[4] is not None else None,
             }
             for r in grp_rows
         ]
         total_matched = sum(g["count"] for g in groups)
 
-        handle_records = []
-        for sr in sample_rows:
-            if layer == "insar_ps_points":
-                handle_records.append(
-                    {
-                        "point_id": sr[0],
-                        "lon": round(float(sr[1]), 5),
-                        "lat": round(float(sr[2]), 5),
-                        "velocity_mm_yr": float(sr[3]),
-                        "coherence": float(sr[4]),
-                        "elevation_m": float(sr[5]),
-                        "vertical_datum": sr[6],
-                    }
-                )
-            else:
-                handle_records.append(
-                    {
-                        "asset_id": sr[0],
-                        "name": sr[1],
-                        "asset_type": sr[2],
-                        "risk_level": sr[3],
-                        "lon": round(float(sr[4]), 5),
-                        "lat": round(float(sr[5]), 5),
-                        "latest_velocity_mm_yr": float(sr[6]),
-                        "elevation_m": float(sr[7]),
-                        "vertical_datum": sr[8],
-                    }
-                )
-
-        handle_id = self.handle_store.create_handle(handle_records, owner_tenant=tenant_id) if handle_records else None
+        handle_records = [
+            {
+                "id": sr[0],
+                "lon": round(float(sr[1]), 5),
+                "lat": round(float(sr[2]), 5),
+                "value": float(sr[3]) if sr[3] is not None else None,
+                "elevation_m": float(sr[4]) if sr[4] is not None else None,
+                "vertical_datum": sr[5],
+            }
+            for sr in sample_rows
+        ]
+        handle_id = self.handle_store.create_handle(handle_records, owner_tenant=resolved_tenant) if handle_records else None
         res = {
             "layer": layer,
-            "engine": "duckdb_geoparquet_hilbert",
+            "engine": "duckdb_geoparquet_hilbert" if lcfg.backend == "geoparquet" else "duckdb_locked",
             "aoi_area_km2": aoi_area_km2,
             "aoi_bbox": [minx, miny, maxx, maxy],
             "total_matched": total_matched,
@@ -478,8 +426,14 @@ class DuckDBEngine:
         min_k: Optional[int] = None,
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if dataset != "insar_ps_points":
-            raise SpatialValidationError("h3_aggregate_region currently supports dataset='insar_ps_points'")
+        lcfg = self.catalog.get_layer(dataset)
+        if not lcfg.h3_columns:
+            raise SpatialValidationError(
+                f"Dataset '{dataset}' has no precomputed h3_columns configured in layers.yaml"
+            )
+        resolved_tenant = _require_tenant_id(tenant_id)
+        src = _source_clause(lcfg)
+        val_col = lcfg.value_column or "0.0"
 
         warnings: List[str] = []
         if aoi_geojson is not None:
@@ -503,75 +457,112 @@ class DuckDBEngine:
 
         minx, miny, maxx, maxy = geom.bounds
         wkt_str = geom.wkt
-        parquet_path = self.settings.readonly_data_dir / "insar_ps_points.parquet"
+        bbox_filter = (
+            f"bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
+            if lcfg.backend == "geoparquet"
+            else ""
+        )
+        params: List[Any] = [maxx, minx, maxy, miny, wkt_str, resolved_tenant] if bbox_filter else [wkt_str, resolved_tenant]
 
-        # Use UBIGINT precomputed H3 columns + native DuckDB h3_cell_to_parent when available
-        if resolved_res in {7, 9, 11}:
-            h3_expr = f"h3_r{resolved_res}"
-        elif self._sandbox.has_h3_ext and resolved_res < 7:
-            h3_expr = f"h3_cell_to_parent(h3_r7, {resolved_res})"
-        elif self._sandbox.has_h3_ext and resolved_res < 9:
-            h3_expr = f"h3_cell_to_parent(h3_r9, {resolved_res})"
-        elif self._sandbox.has_h3_ext and resolved_res < 11:
-            h3_expr = f"h3_cell_to_parent(h3_r11, {resolved_res})"
-        else:
-            h3_expr = "h3_r9"
-            if resolved_res not in {7, 9, 11}:
-                # Compute parent in Python after grouping on h3_r11 if needed
-                h3_expr = "h3_r11" if resolved_res > 9 else "h3_r9"
-
-        sql = f"""
-            SELECT
-                {h3_expr} AS h3_uint,
-                COUNT(*) AS cnt,
-                ROUND(AVG(velocity_mm_yr), 2) AS mean_vel,
-                ROUND(MIN(velocity_mm_yr), 2) AS min_vel,
-                ROUND(QUANTILE_CONT(velocity_mm_yr, 0.10), 2) AS p90_sub
-            FROM read_parquet('{parquet_path}')
-            WHERE bbox.xmin <= ? AND bbox.xmax >= ?
-              AND bbox.ymin <= ? AND bbox.ymax >= ?
-              AND ST_Intersects(geom, ST_GeomFromText(?))
-              AND (? IS NULL OR tenant_id = ?)
-            GROUP BY 1
-        """
-        assert_safe_sql_template(sql)
-        params = [maxx, minx, maxy, miny, wkt_str, tenant_id, tenant_id]
         with self._lock:
-            rows = self.get_connection().execute(sql, params).fetchall()
+            con = self.get_connection()
 
-        # If target resolution wasn't directly materialized/parented in SQL, roll up cleanly
-        agg: Dict[str, List[tuple]] = {}
-        for r in rows:
-            hex_id = h3_uint64_to_hex(int(r[0]))
-            if h3.get_resolution(hex_id) != resolved_res:
-                hex_id = h3.cell_to_parent(hex_id, resolved_res)
-            agg.setdefault(hex_id, []).append(r)
+        # Find exact or nearest finer materialized H3 column
+        direct_col = lcfg.h3_columns.get(resolved_res)
+        finer_candidates = sorted(r for r in lcfg.h3_columns if r >= resolved_res)
+
+        h3_expr: Optional[str] = None
+        if direct_col:
+            h3_expr = direct_col
+        elif self._sandbox.has_h3_ext and finer_candidates:
+            src_col = lcfg.h3_columns[finer_candidates[0]]
+            h3_expr = f"h3_cell_to_parent({src_col}, {resolved_res})"
 
         raw_cells: List[Dict[str, Any]] = []
-        for hex_id, items in agg.items():
-            total_cnt = sum(int(x[1]) for x in items)
-            mean_v = sum(float(x[2]) * int(x[1]) for x in items) / total_cnt
-            min_v = min(float(x[3]) for x in items)
-            p90_v = min(float(x[4]) for x in items)
-            cell_area = float(h3.cell_area(hex_id, unit="km^2"))
-            raw_cells.append(
-                {
-                    "h3": hex_id,
-                    "count": total_cnt,
-                    "area_km2": round(cell_area, 5),
-                    "density_per_km2": round(total_cnt / cell_area, 2) if cell_area > 0 else 0.0,
-                    "mean_velocity_mm_yr": round(mean_v, 2),
-                    "min_velocity_mm_yr": round(min_v, 2),
-                    "p90_subsidence_mm_yr": round(p90_v, 2),
-                }
-            )
+        if h3_expr is not None:
+            sql = f"""
+                SELECT
+                    {h3_expr} AS h3_uint,
+                    COUNT(*) AS cnt,
+                    ROUND(AVG({val_col}), 2) AS mean_vel,
+                    ROUND(MIN({val_col}), 2) AS min_vel,
+                    ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_vel
+                FROM {src}
+                WHERE {bbox_filter}
+                  ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+                  AND {lcfg.tenant_column} = ?
+                GROUP BY 1
+            """
+            assert_safe_sql_template(sql)
+            with self._lock:
+                rows = con.execute(sql, params).fetchall()
+            for r in rows:
+                hex_id = h3_uint64_to_hex(int(r[0]))
+                cell_area = float(h3.cell_area(hex_id, unit="km^2"))
+                cnt = int(r[1])
+                raw_cells.append(
+                    {
+                        "h3": hex_id,
+                        "count": cnt,
+                        "area_km2": round(cell_area, 5),
+                        "density_per_km2": round(cnt / cell_area, 2) if cell_area > 0 else 0.0,
+                        "mean_velocity_mm_yr": float(r[2]),
+                        "min_velocity_mm_yr": float(r[3]),
+                        "p10_velocity_mm_yr": float(r[4]),
+                    }
+                )
+        else:
+            if finer_candidates:
+                src_col = lcfg.h3_columns[finer_candidates[0]]
+                sql = f"""
+                    SELECT {src_col} AS h3_uint, {val_col}
+                    FROM {src}
+                    WHERE {bbox_filter}
+                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+                      AND {lcfg.tenant_column} = ?
+                """
+                assert_safe_sql_template(sql)
+                with self._lock:
+                    pt_rows = con.execute(sql, params).fetchall()
+                grouped_vals: Dict[str, List[float]] = {}
+                for r in pt_rows:
+                    parent_hex = h3.cell_to_parent(h3_uint64_to_hex(int(r[0])), resolved_res)
+                    grouped_vals.setdefault(parent_hex, []).append(float(r[1]))
+            else:
+                sql = f"""
+                    SELECT {lcfg.lat_column}, {lcfg.lon_column}, {val_col}
+                    FROM {src}
+                    WHERE {bbox_filter}
+                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
+                      AND {lcfg.tenant_column} = ?
+                """
+                assert_safe_sql_template(sql)
+                with self._lock:
+                    pt_rows = con.execute(sql, params).fetchall()
+                grouped_vals = {}
+                for r in pt_rows:
+                    cell_hex = h3.latlng_to_cell(float(r[0]), float(r[1]), resolved_res)
+                    grouped_vals.setdefault(cell_hex, []).append(float(r[2]))
 
-        # Enforce spatial k-anonymity
+            for hex_id, vals in grouped_vals.items():
+                arr_v = np.asarray(vals, dtype=np.float64)
+                cell_area = float(h3.cell_area(hex_id, unit="km^2"))
+                cnt = int(arr_v.size)
+                raw_cells.append(
+                    {
+                        "h3": hex_id,
+                        "count": cnt,
+                        "area_km2": round(cell_area, 5),
+                        "density_per_km2": round(cnt / cell_area, 2) if cell_area > 0 else 0.0,
+                        "mean_velocity_mm_yr": round(float(np.mean(arr_v)), 2),
+                        "min_velocity_mm_yr": round(float(np.min(arr_v)), 2),
+                        "p10_velocity_mm_yr": round(float(np.percentile(arr_v, 10)), 2),
+                    }
+                )
+
         kept_cells, suppressed = apply_spatial_k_anonymity(raw_cells, min_k=k_thresh)
-        # Sort by most severe subsidence (lowest mean_velocity_mm_yr)
         kept_cells.sort(key=lambda c: c["mean_velocity_mm_yr"])
 
-        # Keep response compact (<= 350 cells)
         if len(kept_cells) > 350:
             kept_cells = kept_cells[:350]
             warnings.append("Result truncated to top 350 highest-subsidence H3 cells.")

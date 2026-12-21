@@ -34,8 +34,10 @@ async def test_all_7_tools_registered_with_readonly_annotations(settings):
             assert names == EXPECTED_TOOLS
             for t in tools:
                 assert t.annotations is not None
-                assert t.annotations.readOnlyHint is True
-                assert t.annotations.destructiveHint is False
+                ro = getattr(t.annotations, "read_only_hint", getattr(t.annotations, "readOnlyHint", None))
+                destr = getattr(t.annotations, "destructive_hint", getattr(t.annotations, "destructiveHint", None))
+                assert ro is True
+                assert destr is False
     finally:
         ctx.duckdb.close()
 

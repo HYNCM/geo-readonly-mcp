@@ -1,0 +1,135 @@
+layers:
+  - layer_id: infrastructure_assets
+    title: Beijing Chaoyang-Tongzhou Infrastructure Assets
+    source_type: vector
+    backend: duckdb_table
+    uri_or_table: infrastructure_assets
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: asset_id
+    name_column: name
+    type_column: asset_type
+    risk_column: risk_level
+    value_column: latest_velocity_mm_yr
+    elevation_column: elevation_m
+    vertical_datum_column: vertical_datum
+    lon_column: lon
+    lat_column: lat
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [asset_type, risk_level]
+    h3_columns:
+      9: h3_r9
+    postgis_view: api_ro.v_infrastructure_assets
+    fields:
+      - asset_id
+      - name
+      - asset_type
+      - risk_level
+      - design_limit_mm_yr
+      - latest_velocity_mm_yr
+      - elevation_m
+
+  - layer_id: monitoring_zones
+    title: InSAR Urban Subsidence Monitoring Zones
+    source_type: vector
+    backend: duckdb_table
+    uri_or_table: monitoring_zones
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 8
+    geometry_type: polygon
+    id_column: zone_id
+    name_column: zone_name
+    type_column: district
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [district]
+    postgis_view: api_ro.v_monitoring_zones_subdivided
+    postgis_subdivided_view: api_ro.v_monitoring_zones_subdivided
+    fields:
+      - zone_id
+      - zone_name
+      - district
+
+  - layer_id: insar_ps_points
+    title: Sentinel-1 IW InSAR PS/DS Velocity Points (2026-10)
+    source_type: lakehouse
+    backend: geoparquet
+    uri_or_table: "${DATA_DIR}/insar_ps_points.parquet"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: point_id
+    value_column: velocity_mm_yr
+    elevation_column: elevation_m
+    vertical_datum_column: vertical_datum
+    lon_column: lon
+    lat_column: lat
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [observed_month]
+    h3_columns:
+      7: h3_r7
+      9: h3_r9
+      11: h3_r11
+      12: h3_r12
+    fields:
+      - point_id
+      - velocity_mm_yr
+      - coherence
+      - elevation_m
+      - observed_month
+      - h3_r7
+      - h3_r9
+      - h3_r11
+      - h3_r12
+
+  - layer_id: insar_velocity_cog
+    title: Sentinel-1 IW InSAR LOS Velocity COG + SCL Quality Mask
+    source_type: raster
+    backend: cog
+    uri_or_table: "${DATA_DIR}/insar_velocity_cog.tif"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "LOS_RELATIVE"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 10
+    geometry_type: raster
+    fields:
+      - "band_1:los_velocity_mm_yr"
+      - "band_2:scl_quality_mask"
+
+  - layer_id: dem_egm2008_cog
+    title: Regional DEM COG (1985 National Height Datum / EGM2008)
+    source_type: raster
+    backend: cog
+    uri_or_table: "${DATA_DIR}/dem_egm2008_cog.tif"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 10
+    geometry_type: raster
+    fields:
+      - "band_1:elevation_m"
+
+  - layer_id: stac_catalog
+    title: Local InSAR & DEM STAC 1.1 ItemCollection
+    source_type: stac
+    backend: stac_catalog
+    uri_or_table: "${DATA_DIR}/stac_catalog.json"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    recommended_h3_res: 10
+    geometry_type: raster

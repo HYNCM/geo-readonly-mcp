@@ -21,6 +21,7 @@ class GeoMCPSettings(BaseSettings):
     readonly_data_dir: Path = Field(default=_PROJECT_ROOT / "data" / "readonly")
     duckdb_path: Path = Field(default=_PROJECT_ROOT / "data" / "readonly" / "operational.duckdb")
     duckdb_extension_dir: Path = Field(default=_PROJECT_ROOT / ".duckdb_extensions")
+    layers_config: Optional[Path] = Field(default=None)
     spill_dir: Path = Field(default=Path("/tmp/geo_mcp_spill"))
     handle_store_dir: Path = Field(default=Path("/tmp/geo_mcp_handles"))
 
@@ -31,6 +32,8 @@ class GeoMCPSettings(BaseSettings):
     allowed_raster_domains: List[str] = Field(
         default_factory=lambda: ["data.example.org", "stac.example.org"]
     )
+    raster_egress_proxy: Optional[str] = Field(default=None)
+    allow_http_redirects: bool = Field(default=False)
     allowed_hosts: List[str] = Field(
         default_factory=lambda: ["127.0.0.1", "localhost", "127.0.0.1:8080", "localhost:8080"]
     )
@@ -38,7 +41,8 @@ class GeoMCPSettings(BaseSettings):
         default_factory=lambda: ["http://127.0.0.1", "http://localhost", "https://claude.ai"]
     )
 
-    # OAuth 2.1 Resource Server (HTTP mode)
+    # Multi-tenant & OAuth 2.1 Resource Server (HTTP mode)
+    default_stdio_tenant: Optional[str] = Field(default="tenant_bj_metro")
     oauth_required: bool = Field(default=False)
     oauth_issuer: str = Field(default="https://auth.example.com")
     oauth_audience: str = Field(default="https://geo-mcp.example.com/mcp")

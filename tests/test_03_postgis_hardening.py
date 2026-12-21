@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from geo_mcp.engines.postgis_engine import PostGISEngine
+from geo_mcp.security.ssrf import SecurityViolationError
 
 SQL_FILE = Path(__file__).resolve().parents[1] / "sql" / "postgis_init_ro.sql"
 
@@ -24,7 +25,9 @@ def test_postgis_hardening_sql_contains_mandatory_controls():
     assert "USING GIST (tenant_id, geom)" in sql
     assert "ST_Subdivide" in sql
     assert "ENABLE ROW LEVEL SECURITY" in sql
-    assert "current_setting('app.current_tenant', true)" in sql
+    assert "FORCE ROW LEVEL SECURITY" in sql
+    assert "current_setting('app.current_tenant', true) IS NULL" not in sql
+    assert "NULLIF(current_setting('app.current_tenant', true), '') IS NOT NULL" in sql
 
 
 async def test_postgis_engine_uses_readonly_transaction_and_set_local():
@@ -87,3 +90,12 @@ async def test_postgis_engine_uses_readonly_transaction_and_set_local():
     assert res["count"] == 1
     assert any("SET LOCAL statement_timeout" in s[0] for s in executed_stmts)
     assert any("app.current_tenant" in s[0] and s[1] == ("tenant_bj_metro",) for s in executed_stmts)
+
+    with pytest.raises(SecurityViolationError, match="tenant_id"):
+        await engine.query_nearby(
+            layer="infrastructure_assets",
+            lon=116.65,
+            lat=39.92,
+            radius_m=1500.0,
+            tenant_id=None,
+        )

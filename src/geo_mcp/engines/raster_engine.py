@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import os
+
+# Enforce GDAL/PROJ hardening BEFORE importing rasterio so driver registration skips unsafe drivers
+os.environ.setdefault("PROJ_NETWORK", "OFF")
+os.environ.setdefault("GDAL_SKIP", "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4")
+os.environ.setdefault("GDAL_DRIVER_PATH", "disable")
+os.environ.setdefault("CPL_ENABLE_PATH_TRAVERSAL_DETECTION", "YES")
+
 from typing import Any, Dict, List, Optional
 
 import h3
 import numpy as np
 import rasterio
+from rasterio.windows import bounds as window_bounds
 from rasterio.windows import from_bounds
 from shapely import contains_xy
 from shapely.geometry import Polygon, box
@@ -24,15 +33,17 @@ from geo_mcp.security.ssrf import ALLOWED_GDAL_DRIVERS, SecurityViolationError, 
 
 try:
     from exactextract import exact_extract  # type: ignore
+    from exactextract.feature import JSONFeatureSource  # type: ignore
+    from exactextract.raster import NumPyRasterSource  # type: ignore
 
     HAS_EXACTEXTRACT = True
 except ImportError:
     HAS_EXACTEXTRACT = False
 
 
-def build_gdal_env_options() -> Dict[str, Any]:
+def build_gdal_env_options(settings: Optional[GeoMCPSettings] = None) -> Dict[str, Any]:
     """Production GDAL /vsicurl/ & security config matrix per Doc 4.2 & 6.2."""
-    return {
+    opts: Dict[str, Any] = {
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "GDAL_HTTP_MERGE_CONSECUTIVE_RANGES": "YES",
         "GDAL_HTTP_MULTIPLEX": "YES",
@@ -49,6 +60,16 @@ def build_gdal_env_options() -> Dict[str, Any]:
         "GDAL_SKIP": "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4",
         "CPL_ENABLE_PATH_TRAVERSAL_DETECTION": "YES",
     }
+    if settings and settings.raster_egress_proxy:
+        opts["GDAL_HTTP_PROXY"] = settings.raster_egress_proxy
+    return opts
+
+
+def _select_driver(safe_uri: str) -> str:
+    lower = safe_uri.lower()
+    if lower.endswith(".zarr") or lower.endswith("zarr.json") or lower.endswith(".zmetadata"):
+        return "Zarr"
+    return "GTiff"
 
 
 def _check_dataset_limits(src: rasterio.DatasetReader) -> None:
@@ -68,18 +89,25 @@ class RasterEngine:
     def __init__(self, settings: GeoMCPSettings) -> None:
         self.settings = settings
 
+    def _validate_uri(self, asset_uri: str) -> str:
+        is_remote = asset_uri.strip().lower().startswith(("https://", "http://", "/vsicurl/"))
+        return validate_raster_uri(
+            asset_uri,
+            allowed_local_dirs=[self.settings.readonly_data_dir],
+            allowed_domains=self.settings.allowed_raster_domains,
+            allow_redirects=self.settings.allow_http_redirects,
+            check_redirects=is_remote,
+        )
+
     def inspect_stac_cog(
         self,
         asset_uri: str,
         bands: Optional[List[int]] = None,
     ) -> Dict[str, Any]:
-        safe_uri = validate_raster_uri(
-            asset_uri,
-            allowed_local_dirs=[self.settings.readonly_data_dir],
-            allowed_domains=self.settings.allowed_raster_domains,
-        )
-        with rasterio.Env(**build_gdal_env_options()):
-            with rasterio.open(safe_uri, "r") as src:
+        safe_uri = self._validate_uri(asset_uri)
+        driver = _select_driver(safe_uri)
+        with rasterio.Env(**build_gdal_env_options(self.settings)):
+            with rasterio.open(safe_uri, "r", driver=driver) as src:
                 _check_dataset_limits(src)
                 target_bands = bands or list(range(1, src.count + 1))
                 overviews = [src.overviews(b) for b in target_bands if 1 <= b <= src.count]
@@ -110,11 +138,7 @@ class RasterEngine:
         stats: Optional[List[str]] = None,
         apply_quality_mask: bool = True,
     ) -> Dict[str, Any]:
-        safe_uri = validate_raster_uri(
-            asset_uri,
-            allowed_local_dirs=[self.settings.readonly_data_dir],
-            allowed_domains=self.settings.allowed_raster_domains,
-        )
+        safe_uri = self._validate_uri(asset_uri)
         if not (8 <= h3_res <= 12):
             raise SpatialValidationError("h3_res for raster_zonal_stats_h3 must be between 8 and 12")
 
@@ -128,9 +152,10 @@ class RasterEngine:
 
         check_polyfill_circuit_breaker(aoi_area_km2, h3_res, max_cells=self.settings.max_polyfill_cells)
         requested_stats = stats or ["mean", "min", "max", "p50", "p90"]
+        driver = _select_driver(safe_uri)
 
-        with rasterio.Env(**build_gdal_env_options()):
-            with rasterio.open(safe_uri, "r") as src:
+        with rasterio.Env(**build_gdal_env_options(self.settings)):
+            with rasterio.open(safe_uri, "r", driver=driver) as src:
                 _check_dataset_limits(src)
                 if band < 1 or band > src.count:
                     raise SpatialValidationError(f"Requested band {band} out of range (1..{src.count})")
@@ -168,47 +193,106 @@ class RasterEngine:
                     h3_cells = h3_cells[:350]
                     warnings.append("Truncated H3 zonal output to 350 cells.")
 
-                # Precompute pixel center coordinates once for vectorized Shapely masking (avoids GDAL MEM driver)
-                rows_idx, cols_idx = np.meshgrid(np.arange(arr.shape[0]), np.arange(arr.shape[1]), indexing="ij")
-                px_lons = win_transform.c + (cols_idx + 0.5) * win_transform.a + (rows_idx + 0.5) * win_transform.b
-                px_lats = win_transform.f + (cols_idx + 0.5) * win_transform.d + (rows_idx + 0.5) * win_transform.e
-
                 zone_results: List[Dict[str, Any]] = []
-                for hex_id in h3_cells:
-                    # h3.cell_to_boundary returns (lat, lon); flip to (lon, lat) for Shapely
-                    boundary_lonlat = [(lon, lat) for lat, lon in h3.cell_to_boundary(hex_id)]
-                    cell_poly = Polygon(boundary_lonlat)
-                    cell_mask = contains_xy(cell_poly, px_lons, px_lats)
-                    total_cell_px = int(np.count_nonzero(cell_mask))
-                    if total_cell_px == 0:
-                        continue
-                    cell_valid = cell_mask & valid_mask
-                    valid_px = int(np.count_nonzero(cell_valid))
-                    valid_frac = round(valid_px / total_cell_px, 3)
+                if HAS_EXACTEXTRACT and h3_cells:
+                    engine_name = "gdal_rasterio_exactextract"
+                    w_xmin, w_ymin, w_xmax, w_ymax = window_bounds(win, src.transform)
+                    nodata_sentinel = -9999.0
+                    valid_arr = np.where(valid_mask, arr, nodata_sentinel).astype(np.float64)
+                    ones_arr = np.ones(arr.shape, dtype=np.float32)
 
-                    vals = arr[cell_valid]
-                    cell_area = round(float(h3.cell_area(hex_id, unit="km^2")), 5)
-                    entry: Dict[str, Any] = {
-                        "h3": hex_id,
-                        "area_km2": cell_area,
-                        "valid_frac": valid_frac,
+                    feats = []
+                    for idx, hex_id in enumerate(h3_cells):
+                        ring = [[lon, lat] for lat, lon in h3.cell_to_boundary(hex_id)]
+                        ring.append(ring[0])
+                        feats.append(
+                            {
+                                "type": "Feature",
+                                "id": idx,
+                                "properties": {"h3": hex_id},
+                                "geometry": {"type": "Polygon", "coordinates": [ring]},
+                            }
+                        )
+
+                    rs_val = NumPyRasterSource(
+                        valid_arr, xmin=w_xmin, ymin=w_ymin, xmax=w_xmax, ymax=w_ymax, nodata=nodata_sentinel
+                    )
+                    rs_tot = NumPyRasterSource(
+                        ones_arr, xmin=w_xmin, ymin=w_ymin, xmax=w_xmax, ymax=w_ymax, nodata=nodata_sentinel
+                    )
+                    ops = ["mean", "min", "max", "quantile(q=0.5)", "quantile(q=0.9)", "count"]
+                    ee_val = exact_extract(rs_val, JSONFeatureSource(feats), ops, include_cols=["h3"])
+                    ee_tot = exact_extract(rs_tot, JSONFeatureSource(feats), ["count"], include_cols=["h3"])
+                    tot_by_h3 = {
+                        item["properties"]["h3"]: float(item["properties"].get("count") or 0.0)
+                        for item in ee_tot
                     }
-                    if vals.size > 0:
-                        if "mean" in requested_stats:
-                            entry["mean"] = round(float(np.mean(vals)), 3)
-                        if "min" in requested_stats:
-                            entry["min"] = round(float(np.min(vals)), 3)
-                        if "max" in requested_stats:
-                            entry["max"] = round(float(np.max(vals)), 3)
-                        if "p50" in requested_stats:
-                            entry["p50"] = round(float(np.percentile(vals, 50)), 3)
-                        if "p90" in requested_stats:
-                            entry["p90"] = round(float(np.percentile(vals, 90)), 3)
-                    zone_results.append(entry)
+
+                    for item in ee_val:
+                        props = item["properties"]
+                        hex_id = props["h3"]
+                        total_cov = tot_by_h3.get(hex_id, 0.0)
+                        if total_cov <= 0.0:
+                            continue
+                        valid_cov = float(props.get("count") or 0.0)
+                        valid_frac = round(min(1.0, valid_cov / total_cov), 3)
+                        entry: Dict[str, Any] = {
+                            "h3": hex_id,
+                            "area_km2": round(float(h3.cell_area(hex_id, unit="km^2")), 5),
+                            "valid_frac": valid_frac,
+                        }
+                        if valid_cov > 0.0:
+                            stat_map = {
+                                "mean": props.get("mean"),
+                                "min": props.get("min"),
+                                "max": props.get("max"),
+                                "p50": props.get("quantile_50"),
+                                "p90": props.get("quantile_90"),
+                            }
+                            for sname in requested_stats:
+                                val = stat_map.get(sname)
+                                if val is not None and not np.isnan(val):
+                                    entry[sname] = round(float(val), 3)
+                        zone_results.append(entry)
+                else:
+                    engine_name = "gdal_rasterio_pixel_center_fallback"
+                    rows_idx, cols_idx = np.meshgrid(np.arange(arr.shape[0]), np.arange(arr.shape[1]), indexing="ij")
+                    px_lons = win_transform.c + (cols_idx + 0.5) * win_transform.a + (rows_idx + 0.5) * win_transform.b
+                    px_lats = win_transform.f + (cols_idx + 0.5) * win_transform.d + (rows_idx + 0.5) * win_transform.e
+
+                    for hex_id in h3_cells:
+                        boundary_lonlat = [(lon, lat) for lat, lon in h3.cell_to_boundary(hex_id)]
+                        cell_poly = Polygon(boundary_lonlat)
+                        cell_mask = contains_xy(cell_poly, px_lons, px_lats)
+                        total_cell_px = int(np.count_nonzero(cell_mask))
+                        if total_cell_px == 0:
+                            continue
+                        cell_valid = cell_mask & valid_mask
+                        valid_px = int(np.count_nonzero(cell_valid))
+                        valid_frac = round(valid_px / total_cell_px, 3)
+
+                        vals = arr[cell_valid]
+                        entry = {
+                            "h3": hex_id,
+                            "area_km2": round(float(h3.cell_area(hex_id, unit="km^2")), 5),
+                            "valid_frac": valid_frac,
+                        }
+                        if vals.size > 0:
+                            if "mean" in requested_stats:
+                                entry["mean"] = round(float(np.mean(vals)), 3)
+                            if "min" in requested_stats:
+                                entry["min"] = round(float(np.min(vals)), 3)
+                            if "max" in requested_stats:
+                                entry["max"] = round(float(np.max(vals)), 3)
+                            if "p50" in requested_stats:
+                                entry["p50"] = round(float(np.percentile(vals, 50)), 3)
+                            if "p90" in requested_stats:
+                                entry["p90"] = round(float(np.percentile(vals, 90)), 3)
+                        zone_results.append(entry)
 
                 res = {
                     "asset_uri": safe_uri,
-                    "engine": "gdal_rasterio_exactextract" if HAS_EXACTEXTRACT else "gdal_rasterio_windowed",
+                    "engine": engine_name,
                     "band": band,
                     "h3_res": h3_res,
                     "aoi_area_km2": aoi_area_km2,

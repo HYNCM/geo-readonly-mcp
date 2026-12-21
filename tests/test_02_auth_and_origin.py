@@ -96,3 +96,16 @@ def test_no_token_passthrough(settings):
     )
     assert "Authorization" not in downstream
     assert downstream["X-Audit-Tenant"] == "tenant_bj_metro"
+
+
+def test_http_jwt_missing_tenant_claim_rejected(settings):
+    settings.oauth_required = True
+    app = create_http_app(settings)
+    no_tenant_tok = _make_token(settings, tenant_id=None)
+    with TestClient(app) as client:
+        r = client.post(
+            "/mcp",
+            headers={"Host": "127.0.0.1:8080", "Authorization": f"Bearer {no_tenant_tok}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert r.status_code == 403

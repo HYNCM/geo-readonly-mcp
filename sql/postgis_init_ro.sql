@@ -80,24 +80,26 @@ CREATE INDEX IF NOT EXISTS idx_zones_sub_tenant_geom
 -- SELECT zone_id, zone_name, district, tenant_id, ST_Subdivide(geom, 256)
 -- FROM core_geo.monitoring_zones;
 
--- 3. Multi-tenant Row-Level Security (bound via SET LOCAL app.current_tenant)
+-- 3. Multi-tenant Row-Level Security (fail-closed: bound via SET LOCAL app.current_tenant)
 ALTER TABLE core_geo.infrastructure_assets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE core_geo.infrastructure_assets FORCE ROW LEVEL SECURITY;
 ALTER TABLE core_geo.monitoring_zones_subdivided ENABLE ROW LEVEL SECURITY;
+ALTER TABLE core_geo.monitoring_zones_subdivided FORCE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS p_tenant_assets ON core_geo.infrastructure_assets;
 CREATE POLICY p_tenant_assets ON core_geo.infrastructure_assets
     FOR SELECT
     USING (
-        current_setting('app.current_tenant', true) IS NULL
-        OR tenant_id = current_setting('app.current_tenant', true)
+        NULLIF(current_setting('app.current_tenant', true), '') IS NOT NULL
+        AND tenant_id = current_setting('app.current_tenant', true)
     );
 
 DROP POLICY IF EXISTS p_tenant_zones_sub ON core_geo.monitoring_zones_subdivided;
 CREATE POLICY p_tenant_zones_sub ON core_geo.monitoring_zones_subdivided
     FOR SELECT
     USING (
-        current_setting('app.current_tenant', true) IS NULL
-        OR tenant_id = current_setting('app.current_tenant', true)
+        NULLIF(current_setting('app.current_tenant', true), '') IS NOT NULL
+        AND tenant_id = current_setting('app.current_tenant', true)
     );
 
 -- 4. Desensitized read-only views in api_ro schema

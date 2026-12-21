@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install package and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,raster]"
+
+      - name: Pre-install DuckDB spatial & h3 extensions
+        run: |
+          python -c "import duckdb; con = duckdb.connect(config={'extension_directory': '.duckdb_extensions'}); con.execute('INSTALL spatial; INSTALL h3 FROM community;')"
+
+      - name: Generate sample data and run pytest
+        run: |
+          python scripts/generate_sample_data.py
+          pytest -v
+
+      - name: Build wheel & sdist and verify with twine
+        run: |
+          python -m build
+          twine check dist/*

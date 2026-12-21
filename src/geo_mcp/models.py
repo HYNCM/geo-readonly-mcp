@@ -96,7 +96,7 @@ class H3CellMetric(BaseModel):
     density_per_km2: float
     mean_velocity_mm_yr: float
     min_velocity_mm_yr: float
-    p90_subsidence_mm_yr: float
+    p10_velocity_mm_yr: float
 
 
 class H3AggregateResponse(BaseModel):

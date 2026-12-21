@@ -27,6 +27,8 @@ class HandleStore:
         owner_tenant: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
+        if not owner_tenant:
+            raise ValueError("owner_tenant is required for multi-tenant handle isolation")
         handle_id = f"q_{secrets.token_hex(8)}"
         payload = {
             "handle_id": handle_id,
@@ -61,7 +63,7 @@ class HandleStore:
             raise HandleNotFoundError(f"Handle '{handle_id}' has expired")
 
         owner = payload.get("owner_tenant")
-        if owner and caller_tenant and owner != caller_tenant:
+        if not owner or not caller_tenant or owner != caller_tenant:
             raise HandleNotFoundError(f"Handle '{handle_id}' is not accessible to current tenant")
 
         records = payload.get("records", [])
