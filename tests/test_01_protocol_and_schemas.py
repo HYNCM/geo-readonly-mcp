@@ -34,18 +34,15 @@ async def test_all_7_tools_registered_with_readonly_annotations(settings):
             assert names == EXPECTED_TOOLS
             for t in tools:
                 assert t.annotations is not None
-                ro = getattr(t.annotations, "read_only_hint", getattr(t.annotations, "readOnlyHint", None))
-                destr = getattr(t.annotations, "destructive_hint", getattr(t.annotations, "destructiveHint", None))
-                assert ro is True
-                assert destr is False
+                assert t.annotations.read_only_hint is True
+                assert t.annotations.destructive_hint is False
     finally:
         ctx.duckdb.close()
 
 
 def test_stdio_stdout_contains_only_valid_jsonrpc():
-    python_bin = str(PROJECT_ROOT / ".venv" / "bin" / "python")
     proc = subprocess.Popen(
-        [python_bin, "-m", "geo_mcp.server", "--transport", "stdio"],
+        [sys.executable, "-m", "geo_mcp.server", "--transport", "stdio"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

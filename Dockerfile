@@ -4,11 +4,11 @@ FROM python:3.12-slim AS builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc g++ && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml .
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN python -m venv /opt/venv && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv/bin/pip install --no-cache-dir . && \
+    /opt/venv/bin/pip install --no-cache-dir ".[raster]" && \
     /opt/venv/bin/python -c "import duckdb; con = duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}); con.execute('INSTALL spatial; INSTALL h3 FROM community;')"
 
 FROM python:3.12-slim AS runtime

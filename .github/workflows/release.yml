@@ -42,7 +42,7 @@ jobs:
           images: ghcr.io/hyncm/geo-readonly-mcp
           tags: |
             type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
       - uses: docker/build-push-action@v6
         with:
           context: .

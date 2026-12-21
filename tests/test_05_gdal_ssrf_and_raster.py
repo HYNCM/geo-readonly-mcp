@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,7 +92,6 @@ async def test_raster_inspect_and_zonal_stats_h3_with_guardrail(settings):
 
 
 def test_gdal_skip_effective_before_rasterio_import():
-    python_bin = str(PROJECT_ROOT / ".venv" / "bin" / "python")
     code = (
         "import geo_mcp, rasterio\n"
         "with rasterio.Env() as env:\n"
@@ -99,7 +99,7 @@ def test_gdal_skip_effective_before_rasterio_import():
         "    assert 'GTiff' in drivers\n"
         "    assert not any(d in drivers for d in ['VRT', 'MEM', 'PDF', 'HDF4']), drivers\n"
     )
-    proc = subprocess.run([python_bin, "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
 
 
