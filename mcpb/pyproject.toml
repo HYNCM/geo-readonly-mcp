@@ -1,7 +1,7 @@
 [project]
 name = "geo-readonly-mcp-bundle"
-version = "0.2.2"
+version = "0.3.0"
 requires-python = ">=3.12"
 dependencies = [
-    "geo-readonly-mcp[raster]==0.2.2",
+    "geo-readonly-mcp[raster]==0.3.0",
 ]

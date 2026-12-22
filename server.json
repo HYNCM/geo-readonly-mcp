@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.HYNCM/geo-readonly-mcp",
   "title": "geo-readonly-mcp",
-  "description": "Safe read-only GIS & geospatial MCP server for PostGIS, DuckDB, GeoParquet, H3, GDAL/COG & STAC with kernel-level isolation, fail-closed RLS, 5-tier token compression, and layers.yaml.",
+  "description": "Read-only GIS MCP server for PostGIS, DuckDB, GeoParquet, H3, COG & STAC with RLS & token caps.",
   "repository": {
     "url": "https://github.com/HYNCM/geo-readonly-mcp",
     "source": "github"
   },
-  "version": "0.2.2",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "geo-readonly-mcp",
-      "version": "0.2.2",
+      "version": "0.3.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
