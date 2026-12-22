@@ -50,17 +50,21 @@ flowchart LR
 
 ## 快速开始
 
-### 方式一：通过 `uvx` / `pip` 运行（接入你自己的 `layers.yaml`）
+### 方式一：通过 `uvx` / `pip` / `.mcpb` 运行（零配置直连或接入自有 `layers.yaml`）
 
 ```bash
+# 零配置直连：直接指向你的 GeoParquet / COG / STAC 目录
+uvx geo-readonly-mcp --data-dir /path/to/spatial_data --transport stdio
+
+# 或安装后一键生成 layers.yaml 并自动写入 Cursor / Claude Desktop 配置：
 pip install geo-readonly-mcp
-# 从本地 GeoParquet / COG / STAC 目录自动生成 layers.yaml：
-geo-readonly-mcp init --data-dir /path/to/spatial_data
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
 # 一键体检（校验环境、DuckDB 扩展与 GDAL 安全加固）：
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
-# 或使用 uvx 直接启动：
-uvx geo-readonly-mcp --config /path/to/layers.yaml --transport stdio
 ```
+
+> **Claude Desktop `.mcpb` 一键包**：可在 GitHub Releases 下载 `geo-readonly-mcp.mcpb`，基于 `.mcpb` v0.4 的 `uv` 运行时实现桌面端双击安装（无需预打包 `venv`）。
 
 ### 方式二：本地运行 InSAR 完整实践案例
 
@@ -94,7 +98,7 @@ docker compose up --build
 
 ## 通过 `layers.yaml` 接入自有数据
 
-在 `layers.yaml` 中声明任意 PostGIS 视图、GeoParquet、COG 栅格或 STAC 目录（启动期对所有表名与列名执行严格 SQL 标识符白名单校验）：
+在 `layers.yaml` 中声明任意 PostGIS 视图、GeoParquet、投影或经纬度坐标系 COG 栅格（如 UTM `EPSG:326xx` 会自动透明重投影）或 STAC 目录（启动期对所有表名与列名执行严格 SQL 标识符白名单校验；单租户/公开数据集可设 `tenant_column: null` 表示共享图层）：
 
 ```yaml
 layers:

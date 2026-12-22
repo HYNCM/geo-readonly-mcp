@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import duckdb
 import h3
@@ -68,6 +68,7 @@ class DuckDBEngine:
             if extra_dir not in allowed_dirs:
                 allowed_dirs.append(extra_dir)
         self._lock = threading.Lock()
+        self._columns_cache: Dict[str, Dict[str, str]] = {}
         self._sandbox = DuckDBSandbox(
             db_path=settings.duckdb_path,
             allowed_dirs=allowed_dirs,
@@ -86,6 +87,57 @@ class DuckDBEngine:
         if self._con is not None:
             self._con.close()
             self._con = None
+
+    def _layer_columns(self, lcfg: LayerConfig) -> Dict[str, str]:
+        """Inspect and cache {column_name: TYPE_UPPER} for a DuckDB/GeoParquet layer."""
+        if lcfg.layer_id in self._columns_cache:
+            return self._columns_cache[lcfg.layer_id]
+        src = _source_clause(lcfg)
+        sql = f"DESCRIBE SELECT * FROM {src}"
+        assert_safe_sql_template(sql)
+        try:
+            with self._lock:
+                rows = self.get_connection().execute(sql).fetchall()
+        except Exception:
+            return {}
+        cols = {str(r[0]): str(r[1]).upper() for r in rows}
+        self._columns_cache[lcfg.layer_id] = cols
+        return cols
+
+    def _bbox_filter(self, lcfg: LayerConfig) -> str:
+        """Return GeoParquet bbox struct pruning predicate only when a STRUCT bbox column exists."""
+        if lcfg.backend != "geoparquet":
+            return ""
+        cols = self._layer_columns(lcfg)
+        bbox_type = cols.get("bbox", "")
+        if bbox_type.startswith("STRUCT"):
+            return "bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
+        return ""
+
+    def _xy_exprs(self, lcfg: LayerConfig) -> Tuple[str, str]:
+        """Resolve (lon_expr, lat_expr) from scalar columns or GEOMETRY centroid."""
+        cols = self._layer_columns(lcfg)
+        if (
+            lcfg.lon_column
+            and lcfg.lat_column
+            and (not cols or (lcfg.lon_column in cols and lcfg.lat_column in cols))
+        ):
+            return lcfg.lon_column, lcfg.lat_column
+        if cols and lcfg.geom_column not in cols:
+            raise SpatialValidationError(
+                f"Layer '{lcfg.layer_id}' has neither lon/lat columns nor geom_column '{lcfg.geom_column}'."
+            )
+        return (
+            f"ST_X(ST_Centroid({lcfg.geom_column}))",
+            f"ST_Y(ST_Centroid({lcfg.geom_column}))",
+        )
+
+    @staticmethod
+    def _tenant_sql(lcfg: LayerConfig, resolved_tenant: str) -> Tuple[str, List[Any]]:
+        """Build optional tenant predicate and parameter list."""
+        if lcfg.tenant_column:
+            return f" AND {lcfg.tenant_column} = ?", [resolved_tenant]
+        return "", []
 
     def explain_plan(self, sql: str, params: Optional[List[Any]] = None) -> str:
         assert_safe_sql_template(sql)
@@ -177,15 +229,20 @@ class DuckDBEngine:
                     continue
             filtered.append(item.model_dump())
 
+        notes = [
+            "All coordinates are EPSG:4326 (lon, lat) in CGCS2000 (ITRF97@2000.0); do not mix with GCJ-02/BD-09.",
+            "Elevation values carry explicit vertical_datum metadata (1985 National Height Datum vs LOS_RELATIVE).",
+        ]
+        shared_layers = [lcfg.layer_id for lcfg in self.catalog.list_layers() if not lcfg.is_tenant_scoped()]
+        if shared_layers:
+            notes.append(f"Shared (non-tenant-scoped) layers: {shared_layers}")
+
         return {
             "layers": filtered,
             "total_matched": len(filtered),
             "ttlMs": 300_000,
             "cacheScope": "public",
-            "notes": [
-                "All coordinates are EPSG:4326 (lon, lat) in CGCS2000 (ITRF97@2000.0); do not mix with GCJ-02/BD-09.",
-                "Elevation values carry explicit vertical_datum metadata (1985 National Height Datum vs LOS_RELATIVE).",
-            ],
+            "notes": notes,
         }
 
     def query_nearby(
@@ -205,6 +262,11 @@ class DuckDBEngine:
             )
         resolved_tenant = _require_tenant_id(tenant_id)
         src = _source_clause(lcfg)
+        x_expr, y_expr = self._xy_exprs(lcfg)
+        tenant_clause, tenant_params = self._tenant_sql(lcfg, resolved_tenant)
+        warnings: List[str] = []
+        if not lcfg.is_tenant_scoped():
+            warnings.append("Layer has no tenant_column; data is shared across all tenants.")
 
         d_lat = (radius_m / 111_000.0) * 1.15
         cos_lat = max(0.2, abs(np.cos(np.radians(lat))))
@@ -226,15 +288,14 @@ class DuckDBEngine:
                 {val_sel} AS feat_val,
                 {elev_sel} AS feat_elev,
                 {vdatum_sel} AS feat_vdatum,
-                {lcfg.lon_column},
-                {lcfg.lat_column}
+                {x_expr} AS feat_lon,
+                {y_expr} AS feat_lat
             FROM {src}
-            WHERE {lcfg.lon_column} BETWEEN ? AND ?
-              AND {lcfg.lat_column} BETWEEN ? AND ?
-              AND {lcfg.tenant_column} = ?
+            WHERE {x_expr} BETWEEN ? AND ?
+              AND {y_expr} BETWEEN ? AND ?{tenant_clause}
         """
         assert_safe_sql_template(sql)
-        params = [lon - d_lon, lon + d_lon, lat - d_lat, lat + d_lat, resolved_tenant]
+        params: List[Any] = [lon - d_lon, lon + d_lon, lat - d_lat, lat + d_lat, *tenant_params]
         with self._lock:
             rows = self.get_connection().execute(sql, params).fetchall()
 
@@ -273,8 +334,10 @@ class DuckDBEngine:
             "query_center": {"lon": round(lon, 5), "lat": round(lat, 5)},
             "radius_m": radius_m,
             "count": len(matched),
+            "tenant_scoped": lcfg.is_tenant_scoped(),
             "payload_tier": tier,
             "features": matched,
+            "warnings": warnings,
         }
         result["token_estimate"] = estimate_tokens(result)
         return result
@@ -291,6 +354,9 @@ class DuckDBEngine:
         src = _source_clause(lcfg)
 
         geom, warnings = validate_and_repair_geojson(aoi_geojson, max_vertices=self.settings.max_aoi_vertices)
+        if not lcfg.is_tenant_scoped():
+            warnings.append("Layer has no tenant_column; data is shared across all tenants.")
+        tenant_clause, tenant_params = self._tenant_sql(lcfg, resolved_tenant)
         aoi_area_km2 = round(geodesic_area_km2(geom), 4)
         minx, miny, maxx, maxy = [round(v, 5) for v in geom.bounds]
         wkt_str = geom.wkt
@@ -301,12 +367,11 @@ class DuckDBEngine:
             sql = f"""
                 SELECT {lcfg.id_column}, {name_col}, {type_col}, ST_AsWKB({lcfg.geom_column}) AS geom_wkb
                 FROM {src}
-                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-                  AND {lcfg.tenant_column} = ?
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
             """
             assert_safe_sql_template(sql)
             with self._lock:
-                rows = self.get_connection().execute(sql, [wkt_str, resolved_tenant]).fetchall()
+                rows = self.get_connection().execute(sql, [wkt_str, *tenant_params]).fetchall()
 
             records = []
             type_counts: Dict[str, int] = {}
@@ -330,6 +395,7 @@ class DuckDBEngine:
                 "aoi_area_km2": aoi_area_km2,
                 "aoi_bbox": [minx, miny, maxx, maxy],
                 "total_matched": len(records),
+                "tenant_scoped": lcfg.is_tenant_scoped(),
                 "groups": groups,
                 "result_handle": f"geo://results/{handle_id}" if handle_id else None,
                 "payload_tier": "Tier-4 (Summary + Handle)",
@@ -348,11 +414,8 @@ class DuckDBEngine:
         grp_expr = grp_col if grp_col else (lcfg.group_columns[0] if lcfg.group_columns else "'all'")
         val_col = lcfg.value_column or "0.0"
 
-        bbox_filter = (
-            f"bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
-            if lcfg.backend == "geoparquet"
-            else ""
-        )
+        x_expr, y_expr = self._xy_exprs(lcfg)
+        bbox_filter = self._bbox_filter(lcfg)
 
         sql = f"""
             SELECT
@@ -363,26 +426,28 @@ class DuckDBEngine:
                 ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_velocity
             FROM {src}
             WHERE {bbox_filter}
-              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-              AND {lcfg.tenant_column} = ?
+              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
             GROUP BY 1
             ORDER BY cnt DESC
         """
         elev_col = lcfg.elevation_column or "NULL"
         vdatum_col = lcfg.vertical_datum_column or f"'{lcfg.vertical_datum or 'UNSPECIFIED'}'"
         rec_sql = f"""
-            SELECT {lcfg.id_column}, {lcfg.lon_column}, {lcfg.lat_column}, {val_col}, {elev_col}, {vdatum_col}
+            SELECT {lcfg.id_column}, {x_expr}, {y_expr}, {val_col}, {elev_col}, {vdatum_col}
             FROM {src}
             WHERE {bbox_filter}
-              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-              AND {lcfg.tenant_column} = ?
+              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
             ORDER BY {val_col} ASC
             LIMIT 500
         """
         assert_safe_sql_template(sql)
         assert_safe_sql_template(rec_sql)
 
-        params: List[Any] = [maxx, minx, maxy, miny, wkt_str, resolved_tenant] if bbox_filter else [wkt_str, resolved_tenant]
+        params: List[Any] = (
+            [maxx, minx, maxy, miny, wkt_str, *tenant_params]
+            if bbox_filter
+            else [wkt_str, *tenant_params]
+        )
         with self._lock:
             con = self.get_connection()
             grp_rows = con.execute(sql, params).fetchall()
@@ -418,6 +483,7 @@ class DuckDBEngine:
             "aoi_area_km2": aoi_area_km2,
             "aoi_bbox": [minx, miny, maxx, maxy],
             "total_matched": total_matched,
+            "tenant_scoped": lcfg.is_tenant_scoped(),
             "groups": groups,
             "result_handle": f"geo://results/{handle_id}" if handle_id else None,
             "payload_tier": "Tier-4 (Summary + Handle)",
@@ -436,15 +502,17 @@ class DuckDBEngine:
         tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         lcfg = self.catalog.get_layer(dataset)
-        if not lcfg.h3_columns:
+        if lcfg.geometry_type != "point" and not lcfg.h3_columns:
             raise SpatialValidationError(
-                f"Dataset '{dataset}' has no precomputed h3_columns configured in layers.yaml"
+                f"Dataset '{dataset}' has geometry_type='{lcfg.geometry_type}' and no precomputed h3_columns configured in layers.yaml"
             )
         resolved_tenant = _require_tenant_id(tenant_id)
         src = _source_clause(lcfg)
         val_col = lcfg.value_column or "0.0"
 
         warnings: List[str] = []
+        if not lcfg.is_tenant_scoped():
+            warnings.append("Layer has no tenant_column; data is shared across all tenants.")
         if aoi_geojson is not None:
             geom, w = validate_and_repair_geojson(aoi_geojson, max_vertices=self.settings.max_aoi_vertices)
             warnings.extend(w)
@@ -466,17 +534,19 @@ class DuckDBEngine:
 
         minx, miny, maxx, maxy = geom.bounds
         wkt_str = geom.wkt
-        bbox_filter = (
-            f"bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
-            if lcfg.backend == "geoparquet"
-            else ""
+        bbox_filter = self._bbox_filter(lcfg)
+        tenant_clause, tenant_params = self._tenant_sql(lcfg, resolved_tenant)
+        x_expr, y_expr = (None, None) if lcfg.h3_columns else self._xy_exprs(lcfg)
+        params: List[Any] = (
+            [maxx, minx, maxy, miny, wkt_str, *tenant_params]
+            if bbox_filter
+            else [wkt_str, *tenant_params]
         )
-        params: List[Any] = [maxx, minx, maxy, miny, wkt_str, resolved_tenant] if bbox_filter else [wkt_str, resolved_tenant]
 
         with self._lock:
             con = self.get_connection()
 
-        # Find exact or nearest finer materialized H3 column
+        # Find exact or nearest finer materialized H3 column, or compute dynamically for point layers
         direct_col = lcfg.h3_columns.get(resolved_res)
         finer_candidates = sorted(r for r in lcfg.h3_columns if r >= resolved_res)
 
@@ -486,6 +556,10 @@ class DuckDBEngine:
         elif self._sandbox.has_h3_ext and finer_candidates:
             src_col = lcfg.h3_columns[finer_candidates[0]]
             h3_expr = f"h3_cell_to_parent({src_col}, {resolved_res})"
+        elif self._sandbox.has_h3_ext:
+            if x_expr is None or y_expr is None:
+                x_expr, y_expr = self._xy_exprs(lcfg)
+            h3_expr = f"h3_latlng_to_cell({y_expr}, {x_expr}, {resolved_res})"
 
         raw_cells: List[Dict[str, Any]] = []
         if h3_expr is not None:
@@ -498,8 +572,7 @@ class DuckDBEngine:
                     ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_vel
                 FROM {src}
                 WHERE {bbox_filter}
-                  ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-                  AND {lcfg.tenant_column} = ?
+                  ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
                 GROUP BY 1
             """
             assert_safe_sql_template(sql)
@@ -527,8 +600,7 @@ class DuckDBEngine:
                     SELECT {src_col} AS h3_uint, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-                      AND {lcfg.tenant_column} = ?
+                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
                 """
                 assert_safe_sql_template(sql)
                 with self._lock:
@@ -538,16 +610,20 @@ class DuckDBEngine:
                     parent_hex = h3.cell_to_parent(h3_uint64_to_hex(int(r[0])), resolved_res)
                     grouped_vals.setdefault(parent_hex, []).append(float(r[1]))
             else:
+                if x_expr is None or y_expr is None:
+                    x_expr, y_expr = self._xy_exprs(lcfg)
                 sql = f"""
-                    SELECT {lcfg.lat_column}, {lcfg.lon_column}, {val_col}
+                    SELECT {y_expr}, {x_expr}, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?))
-                      AND {lcfg.tenant_column} = ?
+                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+                    LIMIT 500000
                 """
                 assert_safe_sql_template(sql)
                 with self._lock:
                     pt_rows = con.execute(sql, params).fetchall()
+                if len(pt_rows) >= 500_000:
+                    warnings.append("Point aggregation truncated at 500,000 rows.")
                 grouped_vals = {}
                 for r in pt_rows:
                     cell_hex = h3.latlng_to_cell(float(r[0]), float(r[1]), resolved_res)
@@ -586,6 +662,7 @@ class DuckDBEngine:
             "min_k": k_thresh,
             "suppressed_cells": suppressed,
             "returned_cells": len(kept_cells),
+            "tenant_scoped": lcfg.is_tenant_scoped(),
             "cells": kept_cells,
             "payload_tier": "Tier-3 (H3 Hexagon Summary)",
             "warnings": warnings,

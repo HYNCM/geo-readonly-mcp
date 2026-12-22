@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import tomllib
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
+import duckdb
 import pytest
+import yaml
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -204,3 +208,204 @@ def test_server_json_matches_registry_and_readme():
 
     readme_text = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert "<!-- mcp-name: io.github.HYNCM/geo-readonly-mcp -->" in readme_text
+
+
+async def test_third_party_geoparquet_byod(settings, tmp_path):
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    plain_pq = user_dir / "plain.parquet"
+    src_pq = settings.readonly_data_dir / "insar_ps_points.parquet"
+
+    con = duckdb.connect(config={"extension_directory": str(settings.duckdb_extension_dir)})
+    try:
+        con.execute("LOAD spatial;")
+        con.execute(
+            f"COPY (SELECT point_id AS id, velocity_mm_yr AS value, geom AS geometry "
+            f"FROM read_parquet('{src_pq}') LIMIT 2000) TO '{plain_pq}' (FORMAT parquet)"
+        )
+    finally:
+        con.close()
+
+    gen_yaml = tmp_path / "plain_layers.yaml"
+    rc = run_init(["--data-dir", str(user_dir), "--output", str(gen_yaml)])
+    assert rc == 0
+
+    parsed = yaml.safe_load(gen_yaml.read_text(encoding="utf-8"))
+    layer_entry = parsed["layers"][0]
+    assert layer_entry["tenant_column"] is None
+    assert layer_entry["geometry_type"] == "point"
+    layer_id = layer_entry["layer_id"]
+    bx0, by0, bx1, by1 = layer_entry["bbox_wgs84"]
+    cx, cy = round((bx0 + bx1) / 2.0, 5), round((by0 + by1) / 2.0, 5)
+
+    byod_settings = GeoMCPSettings(
+        readonly_data_dir=tmp_path / "empty",
+        duckdb_path=tmp_path / "none.duckdb",
+        duckdb_extension_dir=settings.duckdb_extension_dir,
+        layers_config=gen_yaml,
+        spill_dir=tmp_path / "spill",
+        handle_store_dir=tmp_path / "handles",
+    )
+    mcp, ctx = create_server(byod_settings)
+    try:
+        async with Client(mcp) as client:
+            cat = (await client.call_tool("catalog_discover_layers", {})).data
+            assert cat["total_matched"] == 1
+            assert any("Shared (non-tenant-scoped) layers" in n for n in cat["notes"])
+
+            nearby = (
+                await client.call_tool(
+                    "vector_query_nearby",
+                    {"layer": layer_id, "lon": cx, "lat": cy, "radius_m": 25000},
+                )
+            ).data
+            assert nearby["count"] >= 1
+            assert nearby["tenant_scoped"] is False
+
+            aoi = {
+                "type": "Polygon",
+                "coordinates": [[[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1], [bx0, by0]]],
+            }
+            summary = (
+                await client.call_tool(
+                    "vector_spatial_summary",
+                    {"layer": layer_id, "aoi_geojson": aoi},
+                )
+            ).data
+            assert summary["total_matched"] >= 1
+            assert summary["tenant_scoped"] is False
+
+            h3_agg = (
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": layer_id,
+                        "bbox_wgs84": {"min_lon": bx0, "min_lat": by0, "max_lon": bx1, "max_lat": by1},
+                        "min_k": 1,
+                    },
+                )
+            ).data
+            assert h3_agg["returned_cells"] >= 1
+            assert h3_agg["tenant_scoped"] is False
+    finally:
+        ctx.duckdb.close()
+
+    # Verify default configured layer remains tenant-scoped
+    default_mcp, default_ctx = create_server(settings)
+    try:
+        async with Client(default_mcp) as client:
+            h3_def = (
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": "insar_ps_points",
+                        "bbox_wgs84": {"min_lon": 116.6, "min_lat": 39.88, "max_lon": 116.7, "max_lat": 39.96},
+                        "min_k": 1,
+                    },
+                )
+            ).data
+            assert h3_def["tenant_scoped"] is True
+    finally:
+        default_ctx.duckdb.close()
+
+
+def test_mcpb_manifest_consistent():
+    pyproject = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    proj_ver = pyproject["project"]["version"]
+
+    manifest = json.loads((PROJECT_ROOT / "mcpb" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["manifest_version"] == "0.4"
+    assert manifest["version"] == proj_ver
+    assert manifest["server"]["type"] == "uv"
+    assert manifest["user_config"]["data_dir"]["type"] == "directory"
+
+    mcpb_py = tomllib.loads((PROJECT_ROOT / "mcpb" / "pyproject.toml").read_text(encoding="utf-8"))
+    assert any(f"=={proj_ver}" in dep for dep in mcpb_py["project"]["dependencies"])
+    assert not (PROJECT_ROOT / "mcpb" / "venv").exists()
+    assert not (PROJECT_ROOT / "mcpb" / ".venv").exists()
+
+
+def test_cli_init_client_merge(settings, tmp_path, capsys):
+    user_data = tmp_path / "user_data"
+    user_data.mkdir()
+    shutil.copy2(settings.readonly_data_dir / "insar_ps_points.parquet", user_data / "insar_ps_points.parquet")
+
+    client_cfg = tmp_path / "mcp.json"
+    original_payload = {"mcpServers": {"other": {"command": "x"}}}
+    client_cfg.write_text(json.dumps(original_payload), encoding="utf-8")
+
+    # --dry-run must not mutate existing config
+    rc_dry = run_init(
+        [
+            "--data-dir",
+            str(user_data),
+            "--client",
+            "cursor",
+            "--client-config",
+            str(client_cfg),
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+    assert json.loads(client_cfg.read_text(encoding="utf-8")) == original_payload
+
+    # Actual merge preserves 'other', adds 'geo-readonly-mcp', and writes .bak
+    rc_merge = run_init(
+        [
+            "--data-dir",
+            str(user_data),
+            "--client",
+            "cursor",
+            "--client-config",
+            str(client_cfg),
+        ]
+    )
+    assert rc_merge == 0
+    merged = json.loads(client_cfg.read_text(encoding="utf-8"))
+    assert merged["mcpServers"]["other"] == {"command": "x"}
+    assert "geo-readonly-mcp" in merged["mcpServers"]
+    bak_path = client_cfg.with_name("mcp.json.bak")
+    assert bak_path.exists()
+    assert json.loads(bak_path.read_text(encoding="utf-8")) == original_payload
+
+    # Corrupted JSON must fail without overwriting
+    bad_cfg = tmp_path / "bad.json"
+    bad_raw = "{not valid json"
+    bad_cfg.write_text(bad_raw, encoding="utf-8")
+    rc_bad = run_init(
+        [
+            "--data-dir",
+            str(user_data),
+            "--client",
+            "claude-desktop",
+            "--client-config",
+            str(bad_cfg),
+        ]
+    )
+    assert rc_bad == 1
+    assert bad_cfg.read_text(encoding="utf-8") == bad_raw
+
+
+def test_server_main_data_dir_no_stdout(settings, tmp_path, capsys):
+    from geo_mcp.server import main as server_main
+
+    user_data = tmp_path / "user_data"
+    user_data.mkdir()
+    shutil.copy2(settings.readonly_data_dir / "insar_ps_points.parquet", user_data / "insar_ps_points.parquet")
+
+    mock_mcp = MagicMock()
+    captured_cfg = {}
+
+    def fake_create_server(cfg, http_mode=False):
+        captured_cfg["cfg"] = cfg
+        return mock_mcp, MagicMock()
+
+    capsys.readouterr()
+    with patch("geo_mcp.server.create_server", side_effect=fake_create_server):
+        server_main(["--transport", "stdio", "--data-dir", str(user_data)])
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured_cfg["cfg"].layers_config is not None
+    assert captured_cfg["cfg"].layers_config.exists()
+    mock_mcp.run.assert_called_once_with(transport="stdio", show_banner=False)

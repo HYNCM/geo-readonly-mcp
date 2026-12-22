@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -87,7 +89,7 @@ def _inspect_parquet(
         if not geom_col:
             geom_col = _first_matching(cols, ["geom", "geometry"]) or "geom"
 
-        tenant_col = _first_matching(cols, [default_tenant_col.lower(), "tenant_id", "org_id"]) or default_tenant_col
+        tenant_col = _first_matching(cols, [default_tenant_col.lower(), "tenant_id", "org_id"])
 
         group_cols: List[str] = []
         for c in [type_col, risk_col, _first_matching(cols, ["observed_month"])]:
@@ -104,8 +106,23 @@ def _inspect_parquet(
 
         has_geom_col = any("GEOMETRY" in col_types.get(c, "") or c.lower() in {"geom", "geometry"} for c in cols)
         geometry_type = "polygon" if (not lon_col and not lat_col and has_geom_col) else "point"
+        if has_geom_col and geom_col in cols:
+            try:
+                gtype_row = con.execute(
+                    f"SELECT ST_GeometryType({geom_col}) FROM read_parquet('{escaped_path}') "
+                    f"WHERE {geom_col} IS NOT NULL LIMIT 1"
+                ).fetchone()
+                if gtype_row and gtype_row[0] is not None:
+                    gtype_str = str(gtype_row[0]).upper()
+                    if "POINT" in gtype_str:
+                        geometry_type = "point"
+                    elif "POLYGON" in gtype_str:
+                        geometry_type = "polygon"
+            except duckdb.Error:
+                pass
         source_type = "lakehouse" if h3_cols else "vector"
 
+        bbox_col = _first_matching(cols, ["bbox"])
         bbox_wgs84 = [-180.0, -90.0, 180.0, 90.0]
         if lon_col and lat_col:
             row = con.execute(
@@ -114,13 +131,24 @@ def _inspect_parquet(
             ).fetchone()
             if row and all(v is not None for v in row):
                 bbox_wgs84 = [round(float(v), 5) for v in row]
-        elif "bbox" in col_types:
+        elif bbox_col and col_types.get(bbox_col, "").startswith("STRUCT"):
             row = con.execute(
-                f"SELECT MIN(bbox.xmin), MIN(bbox.ymin), MAX(bbox.xmax), MAX(bbox.ymax) "
+                f"SELECT MIN({bbox_col}.xmin), MIN({bbox_col}.ymin), MAX({bbox_col}.xmax), MAX({bbox_col}.ymax) "
                 f"FROM read_parquet('{escaped_path}')"
             ).fetchone()
             if row and all(v is not None for v in row):
                 bbox_wgs84 = [round(float(v), 5) for v in row]
+        elif has_geom_col and geom_col in cols:
+            try:
+                row = con.execute(
+                    f"SELECT MIN(ST_XMin({geom_col})), MIN(ST_YMin({geom_col})), "
+                    f"MAX(ST_XMax({geom_col})), MAX(ST_YMax({geom_col})) "
+                    f"FROM read_parquet('{escaped_path}')"
+                ).fetchone()
+                if row and all(v is not None for v in row):
+                    bbox_wgs84 = [round(float(v), 5) for v in row]
+            except duckdb.Error:
+                pass
 
         fields = [
             c
@@ -139,12 +167,11 @@ def _inspect_parquet(
             "geometry_type": geometry_type,
             "id_column": id_col,
             "geom_column": geom_col,
+            "lon_column": lon_col,
+            "lat_column": lat_col,
             "tenant_column": tenant_col,
             "fields": fields,
         }
-        if lon_col and lat_col:
-            entry["lon_column"] = lon_col
-            entry["lat_column"] = lat_col
         if name_col:
             entry["name_column"] = name_col
         if type_col:
@@ -238,6 +265,45 @@ def _inspect_stac_json(file_path: Path, layer_id: str) -> Optional[Dict[str, Any
     }
 
 
+def build_layers_from_dir(
+    data_dir: Path,
+    tenant_column: str = "tenant_id",
+    recursive: bool = False,
+    ext_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Scan a directory for GeoParquet, COG, and STAC files and build layer dicts."""
+    pattern = "**/*" if recursive else "*"
+    candidates = sorted(p for p in data_dir.glob(pattern) if p.is_file())
+
+    used_ids: set[str] = set()
+    layers: List[Dict[str, Any]] = []
+    for path in candidates:
+        suffix = path.suffix.lower()
+        if suffix == ".parquet":
+            lid = _sanitize_layer_id(path.stem, used_ids)
+            layers.append(_inspect_parquet(path, lid, tenant_column, ext_dir))
+        elif suffix in {".tif", ".tiff"}:
+            lid = _sanitize_layer_id(path.stem, used_ids)
+            layers.append(_inspect_cog(path, lid))
+        elif suffix == ".json":
+            stac_entry = _inspect_stac_json(path, f"stac_{path.stem}")
+            if stac_entry is not None:
+                stac_entry["layer_id"] = _sanitize_layer_id(path.stem, used_ids)
+                layers.append(stac_entry)
+    return layers
+
+
+def _default_client_config_path(client: str) -> Path:
+    if client == "cursor":
+        return Path.cwd() / ".cursor" / "mcp.json"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
+        return Path(appdata) / "Claude" / "claude_desktop_config.json"
+    return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
+
+
 def run_init(argv: List[str]) -> int:
     """Scan a local spatial data directory and generate layers.yaml + host config snippet."""
     parser = argparse.ArgumentParser(
@@ -252,7 +318,28 @@ def run_init(argv: List[str]) -> int:
     )
     parser.add_argument("--tenant-column", default="tenant_id", help="Default tenant column name")
     parser.add_argument("--recursive", action="store_true", help="Scan subdirectories recursively")
+    parser.add_argument(
+        "--client",
+        choices=["cursor", "claude-desktop"],
+        default=None,
+        help="Merge geo-readonly-mcp entry into Cursor or Claude Desktop MCP config",
+    )
+    parser.add_argument(
+        "--client-config",
+        type=Path,
+        default=None,
+        help="Override target MCP client JSON config path",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print merged client JSON config to stdout without modifying files",
+    )
     args = parser.parse_args(argv)
+
+    if args.output == "-" and args.client:
+        print("Error: --output '-' cannot be combined with --client.", file=sys.stderr)
+        return 1
 
     data_dir = args.data_dir.expanduser().resolve()
     if not data_dir.is_dir():
@@ -260,24 +347,12 @@ def run_init(argv: List[str]) -> int:
         return 1
 
     settings = GeoMCPSettings()
-    pattern = "**/*" if args.recursive else "*"
-    candidates = sorted(p for p in data_dir.glob(pattern) if p.is_file())
-
-    used_ids: set[str] = set()
-    layers: List[Dict[str, Any]] = []
-    for path in candidates:
-        suffix = path.suffix.lower()
-        if suffix == ".parquet":
-            lid = _sanitize_layer_id(path.stem, used_ids)
-            layers.append(_inspect_parquet(path, lid, args.tenant_column, settings.duckdb_extension_dir))
-        elif suffix in {".tif", ".tiff"}:
-            lid = _sanitize_layer_id(path.stem, used_ids)
-            layers.append(_inspect_cog(path, lid))
-        elif suffix == ".json":
-            stac_entry = _inspect_stac_json(path, f"stac_{path.stem}")
-            if stac_entry is not None:
-                stac_entry["layer_id"] = _sanitize_layer_id(path.stem, used_ids)
-                layers.append(stac_entry)
+    layers = build_layers_from_dir(
+        data_dir,
+        tenant_column=args.tenant_column,
+        recursive=args.recursive,
+        ext_dir=settings.duckdb_extension_dir,
+    )
 
     if not layers:
         print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
@@ -309,8 +384,47 @@ def run_init(argv: List[str]) -> int:
             }
         }
     }
-    print("\nClaude Desktop / Cursor (.mcp.json) snippet:", file=info_stream)
-    print(json.dumps(snippet, indent=2), file=info_stream)
+
+    if args.client:
+        target_path = (
+            args.client_config.expanduser().resolve()
+            if args.client_config
+            else _default_client_config_path(args.client)
+        )
+        if target_path.exists():
+            try:
+                existing = json.loads(target_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"Error: Failed to parse existing client config {target_path}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(existing, dict):
+                print(f"Error: Client config {target_path} must be a JSON object.", file=sys.stderr)
+                return 1
+        else:
+            existing = {}
+
+        servers = existing.get("mcpServers")
+        if servers is None:
+            servers = {}
+        if not isinstance(servers, dict):
+            print(f"Error: 'mcpServers' in {target_path} must be a JSON object.", file=sys.stderr)
+            return 1
+
+        merged = dict(existing)
+        merged["mcpServers"] = {**servers, "geo-readonly-mcp": snippet["mcpServers"]["geo-readonly-mcp"]}
+        merged_text = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+
+        if args.dry_run:
+            sys.stdout.write(merged_text)
+        else:
+            if target_path.exists():
+                shutil.copy2(target_path, target_path.with_name(target_path.name + ".bak"))
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            target_path.write_text(merged_text, encoding="utf-8")
+            print(f"Updated client config: {target_path}", file=info_stream)
+    else:
+        print("\nClaude Desktop / Cursor (.mcp.json) snippet:", file=info_stream)
+        print(json.dumps(snippet, indent=2), file=info_stream)
     return 0
 
 
@@ -484,6 +598,35 @@ def run_doctor(argv: List[str]) -> int:
                 "remediation": "Verify rasterio installation.",
             }
         )
+
+    # 5. Tenant Isolation
+    try:
+        catalog_for_tenant = load_layers_catalog(cfg.layers_config, cfg.readonly_data_dir)
+        shared_layers = [
+            lcfg.layer_id
+            for lcfg in catalog_for_tenant.list_layers()
+            if lcfg.backend in {"duckdb_table", "geoparquet"} and not lcfg.is_tenant_scoped()
+        ]
+        if shared_layers and cfg.oauth_required:
+            checks.append(
+                {
+                    "name": "tenant_isolation",
+                    "status": "WARN",
+                    "detail": f"Shared (non-tenant-scoped) layers active under OAuth mode: {', '.join(shared_layers)}",
+                    "remediation": "如需多租户隔离，请添加 tenant_column",
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "tenant_isolation",
+                    "status": "PASS",
+                    "detail": "Tenant isolation configuration OK.",
+                    "remediation": "",
+                }
+            )
+    except Exception:
+        pass
 
     has_fail = any(c["status"] == "FAIL" for c in checks) or not catalog_ok
     if args.json:

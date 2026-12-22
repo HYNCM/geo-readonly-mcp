@@ -55,11 +55,11 @@ class LayerConfig(BaseModel):
     value_column: Optional[str] = None
     elevation_column: Optional[str] = None
     vertical_datum_column: Optional[str] = None
-    lon_column: str = "lon"
-    lat_column: str = "lat"
+    lon_column: Optional[str] = "lon"
+    lat_column: Optional[str] = "lat"
     geom_column: str = "geom"
     geog_column: Optional[str] = None
-    tenant_column: str = "tenant_id"
+    tenant_column: Optional[str] = "tenant_id"
     group_columns: List[str] = Field(default_factory=list)
     h3_columns: Dict[int, str] = Field(default_factory=dict)
 
@@ -112,6 +112,10 @@ class LayerConfig(BaseModel):
     @classmethod
     def check_pg_views(cls, v: Optional[str], info) -> Optional[str]:
         return _validate_view(v, info.field_name)
+
+    def is_tenant_scoped(self) -> bool:
+        """Return True when this layer enforces per-tenant row filtering."""
+        return self.tenant_column is not None
 
 
 class LayersCatalog:

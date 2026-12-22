@@ -16,10 +16,12 @@ from typing import Any, Dict, Iterable, List, Optional
 import h3
 import numpy as np
 import rasterio
+from pyproj import CRS, Transformer
 from rasterio.windows import bounds as window_bounds
 from rasterio.windows import from_bounds
 from shapely import contains_xy
 from shapely.geometry import Polygon, box
+from shapely.ops import transform as shp_transform
 
 from geo_mcp.config import GeoMCPSettings
 from geo_mcp.engines.spatial_math import (
@@ -73,6 +75,15 @@ def _select_driver(safe_uri: str) -> str:
     return "GTiff"
 
 
+def _needs_reproject(src_crs: Any) -> bool:
+    if src_crs is None:
+        return False
+    try:
+        return CRS.from_user_input(src_crs).to_epsg() != 4326
+    except Exception:
+        return False
+
+
 def _check_dataset_limits(src: rasterio.DatasetReader) -> None:
     if src.driver not in ALLOWED_GDAL_DRIVERS:
         raise SecurityViolationError(
@@ -123,17 +134,27 @@ class RasterEngine:
                 target_bands = bands or list(range(1, src.count + 1))
                 overviews = [src.overviews(b) for b in target_bands if 1 <= b <= src.count]
                 tags = dict(src.tags())
+                bounds_native = [round(float(v), 5) for v in src.bounds]
+                if _needs_reproject(src.crs):
+                    wgs_bounds = Transformer.from_crs(src.crs, "EPSG:4326", always_xy=True).transform_bounds(
+                        *src.bounds, densify_pts=21
+                    )
+                    bounds_wgs84 = [round(float(v), 5) for v in wgs_bounds]
+                else:
+                    bounds_wgs84 = bounds_native
                 return {
                     "asset_uri": safe_uri,
                     "driver": src.driver,
                     "crs": str(src.crs),
+                    "crs_is_geographic": bool(src.crs.is_geographic) if src.crs else True,
                     "crs_epoch": tags.get("CRS_EPOCH", "CGCS2000 (ITRF97@2000.0)"),
                     "vertical_datum": tags.get("VERTICAL_DATUM", "UNSPECIFIED"),
                     "width": int(src.width),
                     "height": int(src.height),
                     "band_count": int(src.count),
                     "pixel_size_deg": [round(abs(src.transform.a), 6), round(abs(src.transform.e), 6)],
-                    "bounds_wgs84": [round(v, 5) for v in src.bounds],
+                    "bounds_wgs84": bounds_wgs84,
+                    "bounds_native": bounds_native,
                     "nodata": float(src.nodata) if src.nodata is not None else None,
                     "overviews": overviews,
                     "tags": tags,
@@ -171,12 +192,20 @@ class RasterEngine:
                 if band < 1 or band > src.count:
                     raise SpatialValidationError(f"Requested band {band} out of range (1..{src.count})")
 
+                if _needs_reproject(src.crs):
+                    fwd = Transformer.from_crs("EPSG:4326", src.crs, always_xy=True)
+                    inv = Transformer.from_crs(src.crs, "EPSG:4326", always_xy=True)
+                else:
+                    fwd = None
+                    inv = None
+
+                geom_native = shp_transform(fwd.transform, geom) if fwd else geom
                 raster_box = box(*src.bounds)
-                if not geom.intersects(raster_box):
+                if not geom_native.intersects(raster_box):
                     raise SpatialValidationError("AOI does not intersect raster bounds")
 
-                clipped_geom = geom.intersection(raster_box)
-                win = from_bounds(*clipped_geom.bounds, transform=src.transform).round_offsets().round_lengths()
+                clipped_native = geom_native.intersection(raster_box)
+                win = from_bounds(*clipped_native.bounds, transform=src.transform).round_offsets().round_lengths()
                 if win.width > self.settings.max_raster_window_px or win.height > self.settings.max_raster_window_px:
                     raise SpatialValidationError(
                         f"Raster window ({win.width}x{win.height}) exceeds {self.settings.max_raster_window_px}px limit"
@@ -199,7 +228,8 @@ class RasterEngine:
                     valid_mask &= ~bad_scl
                     scl_applied = True
 
-                h3_cells = polyfill_conservative_overlap(clipped_geom, h3_res)
+                clipped_wgs = shp_transform(inv.transform, clipped_native) if inv else clipped_native
+                h3_cells = polyfill_conservative_overlap(clipped_wgs, h3_res)
                 if len(h3_cells) > 350:
                     h3_cells = h3_cells[:350]
                     warnings.append("Truncated H3 zonal output to 350 cells.")
@@ -216,6 +246,9 @@ class RasterEngine:
                     for idx, hex_id in enumerate(h3_cells):
                         ring = [[lon, lat] for lat, lon in h3.cell_to_boundary(hex_id)]
                         ring.append(ring[0])
+                        if fwd:
+                            xs, ys = fwd.transform([p[0] for p in ring], [p[1] for p in ring])
+                            ring = [[float(x), float(y)] for x, y in zip(xs, ys)]
                         feats.append(
                             {
                                 "type": "Feature",
@@ -274,6 +307,8 @@ class RasterEngine:
                     for hex_id in h3_cells:
                         boundary_lonlat = [(lon, lat) for lat, lon in h3.cell_to_boundary(hex_id)]
                         cell_poly = Polygon(boundary_lonlat)
+                        if fwd:
+                            cell_poly = shp_transform(fwd.transform, cell_poly)
                         cell_mask = contains_xy(cell_poly, px_lons, px_lats)
                         total_cell_px = int(np.count_nonzero(cell_mask))
                         if total_cell_px == 0:
@@ -304,6 +339,7 @@ class RasterEngine:
                 res = {
                     "asset_uri": safe_uri,
                     "engine": engine_name,
+                    "raster_crs": str(src.crs),
                     "band": band,
                     "h3_res": h3_res,
                     "aoi_area_km2": aoi_area_km2,

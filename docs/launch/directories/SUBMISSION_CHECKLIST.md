@@ -22,9 +22,18 @@ mcp-publisher publish
 
 ## 2. Smithery（`smithery.ai`）
 
+> **架构变更说明**：Smithery 已于 **2026-10-31** 正式下线托管代理（`run.tools` / `server.smithery.ai`）与旧版 CLI，转型为直连厂商原生端点的目录索引。
+
 1. 访问 https://smithery.ai/ 并使用 GitHub（`HYNCM`）登录。
-2. 点击 **Add Server**，填入仓库：`https://github.com/HYNCM/geo-readonly-mcp`。
-3. Smithery 会自动读取根目录 `smithery.yaml` 与 `Dockerfile`。
+2. 点击 **Add Server**，填入仓库：`https://github.com/HYNCM/geo-readonly-mcp`，安装方式指向 PyPI / `uvx geo-readonly-mcp`。
+3. 根目录 `smithery.yaml` 仅作历史兼容保留，不再作为托管代理运行依赖。
+
+---
+
+## 2.5 Claude Desktop `.mcpb` 一键包
+
+- 仓库 `mcpb/` 目录提供符合 `.mcpb` `v0.4`（`server.type: "uv"`）的桌面端扩展清单，无需预打包跨平台 `venv/`。
+- 推送 `v*` 标签后，`.github/workflows/release.yml` 中的 `publish-mcpb` Job 会自动校验、打包并上传 `geo-readonly-mcp.mcpb` 至 GitHub Release 资产，供桌面端直接导入。
 
 ---
 

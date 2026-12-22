@@ -106,3 +106,23 @@ jobs:
         run: |
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish
+
+  publish-mcpb:
+    needs: [publish-pypi]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate & pack .mcpb bundle
+        run: |
+          npx -y @anthropic-ai/mcpb validate mcpb/manifest.json
+          npx -y @anthropic-ai/mcpb pack mcpb geo-readonly-mcp.mcpb
+      - name: Upload .mcpb to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: geo-readonly-mcp.mcpb

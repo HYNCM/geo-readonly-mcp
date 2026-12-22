@@ -1,0 +1,50 @@
+{
+  "manifest_version": "0.4",
+  "name": "geo-readonly-mcp",
+  "display_name": "Geo Read-Only MCP",
+  "version": "0.2.2",
+  "description": "Lightweight read-only geospatial MCP server for PostGIS, DuckDB, GeoParquet, H3, GDAL/COG & STAC.",
+  "author": {
+    "name": "HYNCM"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/HYNCM/geo-readonly-mcp"
+  },
+  "license": "Apache-2.0",
+  "server": {
+    "type": "uv",
+    "entry_point": "server/main.py",
+    "mcp_config": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "${__dirname}",
+        "server/main.py",
+        "--transport",
+        "stdio",
+        "--data-dir",
+        "${user_config.data_dir}"
+      ],
+      "env": {
+        "GEO_MCP_DEFAULT_STDIO_TENANT": "${user_config.default_tenant}"
+      }
+    }
+  },
+  "user_config": {
+    "data_dir": {
+      "type": "directory",
+      "title": "Spatial Data Directory",
+      "description": "Local folder containing GeoParquet, COG GeoTIFF, or STAC files",
+      "required": true
+    },
+    "default_tenant": {
+      "type": "string",
+      "title": "Default Tenant ID",
+      "description": "Explicit tenant identifier for stdio read-only isolation",
+      "required": false,
+      "default": "tenant_bj_metro"
+    }
+  }
+}

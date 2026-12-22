@@ -52,17 +52,21 @@ flowchart LR
 
 ## Quickstart
 
-### Option 1: Run via `uvx` / `pip` (Bring Your Own `layers.yaml`)
+### Option 1: Run via `uvx` / `pip` / `.mcpb` (Zero-Config or Bring Your Own `layers.yaml`)
 
 ```bash
+# Zero-config: point directly at your GeoParquet / COG / STAC folder via uvx
+uvx geo-readonly-mcp --data-dir /path/to/spatial_data --transport stdio
+
+# Or install and generate layers.yaml + auto-merge into Cursor / Claude Desktop:
 pip install geo-readonly-mcp
-# Auto-generate layers.yaml from your local GeoParquet / COG / STAC folder:
-geo-readonly-mcp init --data-dir /path/to/spatial_data
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
 # Verify environment, extensions, and GDAL hardening:
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
-# Or run directly with uvx:
-uvx geo-readonly-mcp --config /path/to/layers.yaml --transport stdio
 ```
+
+> **Claude Desktop `.mcpb` Bundle**: Download `geo-readonly-mcp.mcpb` from GitHub Releases for one-click installation powered by the `.mcpb` v0.4 `uv` runtime (no platform-specific `venv` needed).
 
 ### Option 2: Run Locally with Sample InSAR Data
 
@@ -96,7 +100,7 @@ docker compose up --build
 
 ## Bring Your Own Data with `layers.yaml`
 
-Configure any PostGIS view, GeoParquet file, COG raster, or STAC catalog in `layers.yaml` (SQL identifiers are strictly validated at startup):
+Configure any PostGIS view, GeoParquet file, projected or WGS84 COG raster (e.g., UTM `EPSG:326xx` is reprojected transparently), or STAC catalog in `layers.yaml` (SQL identifiers are strictly validated at startup; set `tenant_column: null` for shared single-tenant/public datasets):
 
 ```yaml
 layers:

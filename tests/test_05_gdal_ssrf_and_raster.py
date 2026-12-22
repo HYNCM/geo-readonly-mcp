@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+import numpy as np
 import pytest
+import rasterio
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from pyproj import Transformer
+from rasterio.transform import from_origin
 
+from geo_mcp.config import GeoMCPSettings
 from geo_mcp.engines.raster_engine import RasterEngine, build_gdal_env_options
 from geo_mcp.security.ssrf import SecurityViolationError, validate_remote_redirects
 from geo_mcp.server import create_server
@@ -127,3 +133,86 @@ def test_ssrf_redirect_and_egress_proxy_guard(settings):
     settings.raster_egress_proxy = "http://egress-proxy.internal:3128"
     opts = build_gdal_env_options(settings)
     assert opts["GDAL_HTTP_PROXY"] == "http://egress-proxy.internal:3128"
+
+
+async def test_projected_utm_cog_zonal_stats(settings, tmp_path):
+    utm_dir = tmp_path / "utm"
+    utm_dir.mkdir()
+    utm_tif = utm_dir / "utm_vel.tif"
+
+    tr = Transformer.from_crs("EPSG:4326", "EPSG:32650", always_xy=True)
+    xmin, ymin, xmax, ymax = tr.transform_bounds(116.62, 39.90, 116.68, 39.94)
+    res_m = 10.0
+    width = int(math.ceil((xmax - xmin) / res_m))
+    height = int(math.ceil((ymax - ymin) / res_m))
+    transform = from_origin(xmin, ymax, res_m, res_m)
+
+    band1 = np.full((height, width), -30.0, dtype=np.float32)
+    band2 = np.zeros((height, width), dtype=np.float32)
+    with rasterio.open(
+        utm_tif,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=2,
+        dtype="float32",
+        crs="EPSG:32650",
+        transform=transform,
+        nodata=-9999.0,
+        tiled=True,
+        blockxsize=256,
+        blockysize=256,
+    ) as dst:
+        dst.write(band1, 1)
+        dst.write(band2, 2)
+
+    layers_yaml = tmp_path / "utm_layers.yaml"
+    layers_yaml.write_text(
+        f"""
+layers:
+  - layer_id: utm_cog
+    title: UTM Projected COG
+    source_type: raster
+    backend: cog
+    uri_or_table: "{utm_tif}"
+    crs: EPSG:32650
+    bbox_wgs84: [116.62, 39.90, 116.68, 39.94]
+    geometry_type: raster
+""",
+        encoding="utf-8",
+    )
+    utm_settings = GeoMCPSettings(
+        readonly_data_dir=tmp_path / "empty_readonly",
+        duckdb_path=tmp_path / "none.duckdb",
+        duckdb_extension_dir=settings.duckdb_extension_dir,
+        layers_config=layers_yaml,
+        spill_dir=tmp_path / "spill",
+        handle_store_dir=tmp_path / "handles",
+    )
+
+    mcp, ctx = create_server(utm_settings)
+    try:
+        async with Client(mcp) as client:
+            insp = (await client.call_tool("raster_inspect_stac_cog", {"asset_uri": str(utm_tif)})).data
+            expected = (116.62, 39.90, 116.68, 39.94)
+            for got, exp in zip(insp["bounds_wgs84"], expected):
+                assert abs(got - exp) < 0.01
+            assert insp["crs_is_geographic"] is False
+
+            small_aoi = {
+                "type": "Polygon",
+                "coordinates": [[[116.635, 39.91], [116.66, 39.91], [116.66, 39.93], [116.635, 39.93], [116.635, 39.91]]],
+            }
+            zonal = (
+                await client.call_tool(
+                    "raster_zonal_stats_h3",
+                    {"asset_uri": str(utm_tif), "aoi_geojson": small_aoi, "band": 1, "h3_res": 10},
+                )
+            ).data
+            assert zonal["raster_crs"] == "EPSG:32650"
+            assert len(zonal["cells"]) >= 1
+            for cell in zonal["cells"]:
+                assert abs(cell["mean"] - (-30.0)) <= 0.3
+    finally:
+        ctx.duckdb.close()
