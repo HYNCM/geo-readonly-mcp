@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "geo-readonly-mcp",
   "display_name": "Geo Read-Only MCP",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Lightweight read-only geospatial MCP server for PostGIS, DuckDB, GeoParquet, H3, GDAL/COG & STAC.",
   "author": {
     "name": "HYNCM"

@@ -443,34 +443,38 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--data-dir", default=None, help="Auto-discover spatial files in directory without layers.yaml")
     args = parser.parse_args(raw_args)
 
+    from pathlib import Path
+
     cfg = GeoMCPSettings()
-    if args.config:
-        from pathlib import Path
+    cli_config = args.config.strip() if isinstance(args.config, str) and args.config.strip() else None
+    cli_data_dir = args.data_dir.strip() if isinstance(args.data_dir, str) and args.data_dir.strip() else None
 
-        cfg.layers_config = Path(args.config)
-    elif args.data_dir:
-        import tempfile
-        from pathlib import Path
+    if cli_config:
+        cfg.layers_config = Path(cli_config)
+    elif cfg.layers_config is None:
+        effective_data_dir = Path(cli_data_dir) if cli_data_dir else cfg.data_dir
+        if effective_data_dir is not None:
+            import tempfile
 
-        import yaml
+            import yaml
 
-        from geo_mcp.catalog import load_layers_catalog
-        from geo_mcp.cli import build_layers_from_dir
+            from geo_mcp.catalog import load_layers_catalog
+            from geo_mcp.cli import build_layers_from_dir
 
-        data_dir = Path(args.data_dir).expanduser().resolve()
-        if not data_dir.is_dir():
-            print(f"Error: --data-dir is not a directory: {data_dir}", file=sys.stderr)
-            sys.exit(2)
-        layers = build_layers_from_dir(data_dir, ext_dir=cfg.duckdb_extension_dir)
-        if not layers:
-            print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
-            sys.exit(2)
-        auto_dir = Path(tempfile.mkdtemp(prefix="geo_mcp_auto_"))
-        auto_yaml = auto_dir / "layers.yaml"
-        auto_yaml.write_text(yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        load_layers_catalog(auto_yaml, data_dir)
-        cfg.layers_config = auto_yaml
-        logger.info("Auto-discovered %d layer(s) from %s", len(layers), data_dir)
+            data_dir = effective_data_dir.expanduser().resolve()
+            if not data_dir.is_dir():
+                print(f"Error: --data-dir is not a directory: {data_dir}", file=sys.stderr)
+                sys.exit(2)
+            layers = build_layers_from_dir(data_dir, ext_dir=cfg.duckdb_extension_dir)
+            if not layers:
+                print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
+                sys.exit(2)
+            auto_dir = Path(tempfile.mkdtemp(prefix="geo_mcp_auto_"))
+            auto_yaml = auto_dir / "layers.yaml"
+            auto_yaml.write_text(yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True), encoding="utf-8")
+            load_layers_catalog(auto_yaml, data_dir)
+            cfg.layers_config = auto_yaml
+            logger.info("Auto-discovered %d layer(s) from %s", len(layers), data_dir)
     if args.transport == "stdio":
         mcp, _ = create_server(cfg)
         mcp.run(transport="stdio", show_banner=False)

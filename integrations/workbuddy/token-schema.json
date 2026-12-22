@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "GEO_MCP_DATA_DIR": {
+      "type": "string",
+      "title": "本地空间数据目录 (可选)",
+      "description": "包含 GeoParquet (.parquet)、COG (.tif/.tiff) 或 STAC (.json) 文件的本地目录路径；未指定 layers.yaml 时自动发现图层。"
+    },
+    "GEO_MCP_LAYERS_CONFIG": {
+      "type": "string",
+      "title": "layers.yaml 配置文件路径 (可选)",
+      "description": "自定义图层目录 YAML 文件的绝对路径；优先级高于本地空间数据目录。"
+    },
+    "GEO_MCP_DEFAULT_STDIO_TENANT": {
+      "type": "string",
+      "title": "默认租户标识 (Tenant ID)",
+      "default": "tenant_bj_metro",
+      "description": "stdio 本地只读模式下的显式租户隔离标识。"
+    },
+    "GEO_MCP_POSTGIS_DSN": {
+      "type": "string",
+      "title": "PostGIS 只读副本 DSN (可选)",
+      "format": "password",
+      "description": "可选的 PostgreSQL/PostGIS 只读副本连接串（例如 postgresql://geo_mcp_ro:***@host:6432/db）。"
+    }
+  },
+  "required": []
+}

@@ -39,7 +39,7 @@ Instead of dumping raw SQL or megabyte GeoJSON polygons into an LLM's context wi
 
 ```mermaid
 flowchart LR
-    Host["AI Host (Claude / Cursor / HTTP Client)"] -->|stdio or Streamable HTTP| Auth["Zero-Trust Layer (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
+    Host["AI Host (Claude / Cursor / WorkBuddy / DSH / HTTP)"] -->|stdio or Streamable HTTP| Auth["Zero-Trust Layer (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
     Auth --> Server["FastMCP 4.x Server (7 Atomic Read-Only Tools + OTel + Payload Guard)"]
     Catalog["layers.yaml Catalog"] --> Server
     Server -->|Operational Vectors| PG["PostGIS 3.6 Adapter (PgBouncer SET LOCAL + Fail-Closed RLS)"]
@@ -58,15 +58,20 @@ flowchart LR
 # Zero-config: point directly at your GeoParquet / COG / STAC folder via uvx
 uvx geo-readonly-mcp --data-dir /path/to/spatial_data --transport stdio
 
-# Or install and generate layers.yaml + auto-merge into Cursor / Claude Desktop:
+# Or install and generate layers.yaml + auto-merge into Cursor / Claude Desktop / WorkBuddy / DSH:
 pip install geo-readonly-mcp
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client workbuddy --dry-run
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client dsh --dry-run
 # Verify environment, extensions, and GDAL hardening:
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 ```
 
-> **Claude Desktop `.mcpb` Bundle**: Download `geo-readonly-mcp.mcpb` from GitHub Releases for one-click installation powered by the `.mcpb` v0.4 `uv` runtime (no platform-specific `venv` needed).
+> **Desktop & Agent Bundles (`.mcpb` / WorkBuddy / DSH)**:
+> - **Claude Desktop**: Download `geo-readonly-mcp.mcpb` from GitHub Releases for one-click `.mcpb` v0.4 `uv` installation;
+> - **Tencent WorkBuddy**: Use `geo-readonly-mcp-workbuddy-connector.zip` from Releases (source in [integrations/workbuddy/](integrations/workbuddy/README.md)) or `config/workbuddy_mcp_config.json`;
+> - **DeepSeek Harness (DSH)**: Install the Cordis bundle in [integrations/dsh/](integrations/dsh/README.md) via `dsh plugin --profile web add` (`mcp__geo_readonly__*`).
 
 ### Option 2: Run Locally with Sample InSAR Data
 

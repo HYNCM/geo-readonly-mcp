@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "geo-readonly-mcp": {
+      "type": "streamable-http",
+      "url": "https://geo-mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GEO_MCP_TOKEN}"
+      },
+      "description": "Lightweight read-only spatial MCP server (remote Streamable HTTP)"
+    }
+  }
+}

@@ -59,3 +59,57 @@ mcp-publisher publish
 ```markdown
 - [geo-readonly-mcp](https://github.com/HYNCM/geo-readonly-mcp) - Lightweight read-only spatial MCP server (PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/exactextract) with kernel-level isolation, fail-closed multi-tenant RLS, 5-tier payload compression, and declarative `layers.yaml` configuration.
 ```
+
+---
+
+## 6. 腾讯 WorkBuddy 开放平台 & 自定义连接器
+
+仓库 `integrations/workbuddy/` 已备齐扁平打包所需的 `connector-meta.json`、`mcp.json`、`token-schema.json`、`icon.svg` 与 `skills/geo-readonly-spatial/SKILL.md`：
+
+1. **生成扁平 `.zip` 连接器包**（`connector-meta.json` 必须直接位于压缩包根目录）：
+   ```bash
+   python scripts/build_platform_packages.py --output-dir dist
+   # 产物：dist/geo-readonly-mcp-workbuddy-connector.zip
+   ```
+   > 推送 `v*` 标签时，`.github/workflows/release.yml` 中的 `publish-platform-packages` Job 会自动构建并上传至 GitHub Release 资产。
+2. **本地快速校验（冒烟测试）**：
+   ```bash
+   geo-readonly-mcp init --data-dir /path/to/spatial_data --client workbuddy --dry-run
+   geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
+   ```
+3. **开放平台提交上架**：
+   - 登录 WorkBuddy 开放平台 -> **连接器（Connector）** 发布入口。
+   - 上传 `geo-readonly-mcp-workbuddy-connector.zip`，核对 `connector-meta.json` 中的中英文名称、版本号与 `minWorkbuddyVersion`（`4.24.0`），提交审核并发布（后续迭代请使用“更新版本”以保留历史关联数据）。
+4. **远程 Streamable HTTP 企业部署注意事项**：
+   - 服务端需开启 `GEO_MCP_OAUTH_REQUIRED=true`，并在 `GEO_MCP_ALLOWED_HOSTS` / `GEO_MCP_ALLOWED_ORIGINS` 中放行服务端域名与 WorkBuddy 来源（如 `https://workbuddy.ai`）；客户端模板见 `integrations/workbuddy/mcp.streamable-http.json` 与 `config/workbuddy_mcp_http_config.json`。
+
+---
+
+## 7. DeepSeek Harness (DSH) 插件 Bundle & 社区市场
+
+仓库 `integrations/dsh/` 已提供标准 Cordis Bundle（`package.json` 声明 `dsh.bundle.patch: "cordis.patch.yml"`，挂载 `@deepseek-ai/dsh-mcp-client`，工具命名空间为 `mcp__geo_readonly__*`）：
+
+1. **打包或发布到 npm**：
+   ```bash
+   python scripts/build_platform_packages.py --output-dir dist
+   # 产物：dist/geo-readonly-mcp-dsh-bundle.tar.gz
+   # 如需发布至 npm：
+   cd integrations/dsh && npm publish
+   ```
+2. **用户侧安装与配置**：
+   - 通过 `dsh plugin` CLI 安装：
+     ```bash
+     dsh plugin --profile web add dsh-mcp-geo-readonly
+     # 或直接从 GitHub 安装：
+     dsh plugin --profile web add "github:HYNCM/geo-readonly-mcp#main"
+     ```
+   - 或通过 `geo-readonly-mcp init` 自动合并至 `$DSH_HOME/profiles/web/cordis.patch.yml`（保留已有 `!!js` 表达式并创建 `.bak` 备份）：
+     ```bash
+     geo-readonly-mcp init --data-dir /path/to/spatial_data --client dsh --dry-run
+     ```
+   - 远程 Streamable HTTP 模板见 `integrations/dsh/cordis.patch.http.yml` 与 `config/dsh_cordis_patch_http.yml`。
+3. **提交至 DSH 社区目录（`awesome-dsh-plugin` / `DSH Marketplace`）PR 模板**：
+   - `integrations/dsh/README.md` 顶部已包含标准元数据注释块（Name / Version / Tags / Compatible Harness / Repository）。
+   ```markdown
+   - [dsh-mcp-geo-readonly](https://github.com/HYNCM/geo-readonly-mcp/tree/main/integrations/dsh) - Read-only geospatial MCP bundle (PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/COG/STAC) via `@deepseek-ai/dsh-mcp-client` (`mcp__geo_readonly__*`).
+   ```

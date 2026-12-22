@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "geo-readonly-mcp": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "geo-readonly-mcp",
+        "--data-dir",
+        "/path/to/spatial_data",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "GEO_MCP_DEFAULT_STDIO_TENANT": "tenant_bj_metro",
+        "PROJ_NETWORK": "OFF",
+        "GDAL_SKIP": "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4"
+      },
+      "description": "Lightweight read-only spatial MCP server (PostGIS/DuckDB/H3/COG/STAC)"
+    }
+  }
+}

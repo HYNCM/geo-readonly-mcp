@@ -26,6 +26,31 @@ from geo_mcp.security.ssrf import _check_local_file_header
 
 _IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _H3_COL_RE = re.compile(r"^h3_r(\d+)$")
+_GDAL_SKIP_DEFAULT = "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4"
+
+
+class _CordisJsExpr(str):
+    """YAML string tagged with !!js for DeepSeek Harness Cordis patch files."""
+
+
+class _CordisLoader(yaml.SafeLoader):
+    """SafeLoader that preserves DSH !!js expressions."""
+
+
+class _CordisDumper(yaml.SafeDumper):
+    """SafeDumper that emits DSH !!js expressions."""
+
+
+def _construct_cordis_js(loader: yaml.Loader, node: yaml.Node) -> _CordisJsExpr:
+    return _CordisJsExpr(loader.construct_scalar(node))
+
+
+def _represent_cordis_js(dumper: yaml.Dumper, data: _CordisJsExpr) -> yaml.ScalarNode:
+    return dumper.represent_scalar("tag:yaml.org,2002:js", str(data))
+
+
+_CordisLoader.add_constructor("tag:yaml.org,2002:js", _construct_cordis_js)
+_CordisDumper.add_representer(_CordisJsExpr, _represent_cordis_js)
 
 
 def _sanitize_layer_id(stem: str, used: set[str]) -> str:
@@ -296,6 +321,11 @@ def build_layers_from_dir(
 def _default_client_config_path(client: str) -> Path:
     if client == "cursor":
         return Path.cwd() / ".cursor" / "mcp.json"
+    if client == "workbuddy":
+        return Path.home() / ".workbuddy" / "mcp.json"
+    if client == "dsh":
+        dsh_home = Path(os.environ.get("DSH_HOME", str(Path.home() / ".dsh"))).expanduser()
+        return dsh_home / "profiles" / "web" / "cordis.patch.yml"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
     if sys.platform == "win32":
@@ -304,13 +334,130 @@ def _default_client_config_path(client: str) -> Path:
     return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
 
 
+def _build_client_entry(client: str, transport: str, config_ref: str, url: str) -> Dict[str, Any]:
+    if client == "dsh":
+        if transport == "streamable-http":
+            return {
+                "id": "mcp-geo-readonly-http",
+                "name": "@deepseek-ai/dsh-mcp-client",
+                "config": {
+                    "serverName": "geo_readonly",
+                    "transport": "streamable-http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": _CordisJsExpr("`Bearer ${process.env.GEO_MCP_TOKEN || ''}`"),
+                    },
+                    "toolCallTimeoutMs": 120000,
+                },
+            }
+        return {
+            "id": "mcp-geo-readonly",
+            "name": "@deepseek-ai/dsh-mcp-client",
+            "config": {
+                "serverName": "geo_readonly",
+                "transport": "stdio",
+                "command": "uvx",
+                "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
+                "env": {
+                    "PROJ_NETWORK": "OFF",
+                    "GDAL_SKIP": _GDAL_SKIP_DEFAULT,
+                },
+                "toolCallTimeoutMs": 120000,
+            },
+        }
+
+    if client == "workbuddy":
+        if transport == "streamable-http":
+            return {
+                "type": "streamable-http",
+                "url": url,
+                "headers": {"Authorization": "Bearer ${GEO_MCP_TOKEN}"},
+                "description": "Lightweight read-only spatial MCP server (remote Streamable HTTP)",
+            }
+        return {
+            "type": "stdio",
+            "command": "uvx",
+            "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
+            "env": {
+                "PROJ_NETWORK": "OFF",
+                "GDAL_SKIP": _GDAL_SKIP_DEFAULT,
+            },
+            "description": "Lightweight read-only spatial MCP server (PostGIS/DuckDB/H3/COG/STAC)",
+        }
+
+    # cursor / claude-desktop
+    if transport == "streamable-http":
+        return {
+            "url": url,
+            "headers": {"Authorization": "Bearer ${GEO_MCP_TOKEN}"},
+        }
+    return {
+        "command": "uvx",
+        "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
+    }
+
+
+def _merge_dsh_patch(target_path: Path, entry: Dict[str, Any], dry_run: bool, info_stream: Any) -> int:
+    if target_path.exists():
+        raw_text = target_path.read_text(encoding="utf-8")
+        if raw_text.strip():
+            try:
+                existing = yaml.load(raw_text, Loader=_CordisLoader)
+            except (OSError, yaml.YAMLError) as exc:
+                print(f"Error: Failed to parse existing DSH patch {target_path}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(existing, list):
+                print(f"Error: DSH patch {target_path} must be a YAML list.", file=sys.stderr)
+                return 1
+        else:
+            existing = []
+    else:
+        existing = []
+
+    merged: List[Any] = []
+    replaced = False
+    first_insert_idx: Optional[int] = None
+    for item in existing:
+        if isinstance(item, dict) and isinstance(item.get("insert"), list):
+            if first_insert_idx is None:
+                first_insert_idx = len(merged)
+            new_insert: List[Any] = []
+            for row in item["insert"]:
+                if isinstance(row, dict) and row.get("id") == entry["id"]:
+                    if not replaced:
+                        new_insert.append(entry)
+                        replaced = True
+                else:
+                    new_insert.append(row)
+            merged.append({**item, "insert": new_insert})
+        else:
+            merged.append(item)
+
+    if not replaced:
+        if first_insert_idx is not None:
+            merged[first_insert_idx]["insert"].append(entry)
+        else:
+            merged.append({"insert": [entry]})
+
+    dumped = yaml.dump(merged, Dumper=_CordisDumper, sort_keys=False, allow_unicode=True)
+    if dry_run:
+        sys.stdout.write(dumped)
+    else:
+        if target_path.exists():
+            shutil.copy2(target_path, target_path.with_name(target_path.name + ".bak"))
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(dumped, encoding="utf-8")
+        print(f"Updated DSH Cordis patch: {target_path}", file=info_stream)
+    return 0
+
+
 def run_init(argv: List[str]) -> int:
     """Scan a local spatial data directory and generate layers.yaml + host config snippet."""
     parser = argparse.ArgumentParser(
         prog="geo-readonly-mcp init",
         description="Auto-generate layers.yaml from local GeoParquet, COG, and STAC files.",
     )
-    parser.add_argument("--data-dir", required=True, type=Path, help="Directory containing spatial files")
+    parser.add_argument("--data-dir", default=None, type=Path, help="Directory containing spatial files")
     parser.add_argument(
         "--output",
         default=None,
@@ -320,20 +467,31 @@ def run_init(argv: List[str]) -> int:
     parser.add_argument("--recursive", action="store_true", help="Scan subdirectories recursively")
     parser.add_argument(
         "--client",
-        choices=["cursor", "claude-desktop"],
+        choices=["cursor", "claude-desktop", "workbuddy", "dsh"],
         default=None,
-        help="Merge geo-readonly-mcp entry into Cursor or Claude Desktop MCP config",
+        help="Merge geo-readonly-mcp entry into Cursor, Claude Desktop, WorkBuddy, or DSH config",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "streamable-http"],
+        default="stdio",
+        help="Transport mode for generated client configuration (default: stdio)",
+    )
+    parser.add_argument(
+        "--url",
+        default="http://127.0.0.1:8080/mcp",
+        help="Remote Streamable HTTP MCP endpoint URL (used with --transport streamable-http)",
     )
     parser.add_argument(
         "--client-config",
         type=Path,
         default=None,
-        help="Override target MCP client JSON config path",
+        help="Override target MCP client config path",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print merged client JSON config to stdout without modifying files",
+        help="Print merged client config to stdout without modifying files",
     )
     args = parser.parse_args(argv)
 
@@ -341,49 +499,60 @@ def run_init(argv: List[str]) -> int:
         print("Error: --output '-' cannot be combined with --client.", file=sys.stderr)
         return 1
 
-    data_dir = args.data_dir.expanduser().resolve()
-    if not data_dir.is_dir():
-        print(f"Error: --data-dir is not a directory: {data_dir}", file=sys.stderr)
+    if args.data_dir is None and not (args.transport == "streamable-http" and args.client):
+        print("Error: --data-dir is required unless --transport streamable-http is used with --client.", file=sys.stderr)
         return 1
-
-    settings = GeoMCPSettings()
-    layers = build_layers_from_dir(
-        data_dir,
-        tenant_column=args.tenant_column,
-        recursive=args.recursive,
-        ext_dir=settings.duckdb_extension_dir,
-    )
-
-    if not layers:
-        print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
-        return 1
-
-    yaml_text = yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True)
 
     write_stdout = args.output == "-"
-    if write_stdout:
-        for item in layers:
-            LayerConfig(**item)
-        sys.stdout.write(yaml_text)
-        config_ref = "<path/to/layers.yaml>"
-        info_stream = sys.stderr
-    else:
-        output_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "layers.yaml")
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(yaml_text, encoding="utf-8")
-        load_layers_catalog(output_path, data_dir)
-        config_ref = str(output_path)
-        info_stream = sys.stdout
-        print(f"Generated {output_path} with {len(layers)} layer(s).", file=info_stream)
+    if args.data_dir is not None:
+        data_dir = args.data_dir.expanduser().resolve()
+        if not data_dir.is_dir():
+            print(f"Error: --data-dir is not a directory: {data_dir}", file=sys.stderr)
+            return 1
 
-    snippet = {
-        "mcpServers": {
-            "geo-readonly-mcp": {
-                "command": "uvx",
-                "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
-            }
-        }
-    }
+        settings = GeoMCPSettings()
+        layers = build_layers_from_dir(
+            data_dir,
+            tenant_column=args.tenant_column,
+            recursive=args.recursive,
+            ext_dir=settings.duckdb_extension_dir,
+        )
+
+        if not layers:
+            print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
+            return 1
+
+        yaml_text = yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True)
+
+        if write_stdout:
+            for item in layers:
+                LayerConfig(**item)
+            sys.stdout.write(yaml_text)
+            config_ref = "<path/to/layers.yaml>"
+            info_stream = sys.stderr
+        else:
+            output_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "layers.yaml")
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(yaml_text, encoding="utf-8")
+            load_layers_catalog(output_path, data_dir)
+            config_ref = str(output_path)
+            info_stream = sys.stdout
+            print(f"Generated {output_path} with {len(layers)} layer(s).", file=info_stream)
+    else:
+        config_ref = "<path/to/layers.yaml>"
+        info_stream = sys.stderr if args.dry_run else sys.stdout
+
+    if args.client == "dsh":
+        dsh_entry = _build_client_entry("dsh", args.transport, config_ref, args.url)
+        target_path = (
+            args.client_config.expanduser().resolve()
+            if args.client_config
+            else _default_client_config_path("dsh")
+        )
+        return _merge_dsh_patch(target_path, dsh_entry, args.dry_run, info_stream)
+
+    entry = _build_client_entry(args.client or "cursor", args.transport, config_ref, args.url)
+    snippet = {"mcpServers": {"geo-readonly-mcp": entry}}
 
     if args.client:
         target_path = (

@@ -1,0 +1,10 @@
+- insert:
+    - id: mcp-geo-readonly-http
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: geo_readonly
+        transport: streamable-http
+        url: https://geo-mcp.example.com/mcp
+        headers:
+          Authorization: !!js '`Bearer ${process.env.GEO_MCP_TOKEN || ""}`'
+        toolCallTimeoutMs: 120000

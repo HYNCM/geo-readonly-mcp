@@ -126,3 +126,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: geo-readonly-mcp.mcpb
+
+  publish-platform-packages:
+    needs: [publish-pypi, publish-mcpb]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyyaml
+      - name: Build WorkBuddy connector zip & DSH bundle tarball
+        run: python scripts/build_platform_packages.py --output-dir dist_platforms
+      - name: Upload platform packages to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist_platforms/geo-readonly-mcp-workbuddy-connector.zip
+            dist_platforms/geo-readonly-mcp-dsh-bundle.tar.gz

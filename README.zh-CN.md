@@ -37,7 +37,7 @@
 
 ```mermaid
 flowchart LR
-    Host["AI 宿主 (Claude / Cursor / HTTP 客户端)"] -->|stdio 或 Streamable HTTP| Auth["零信任网关 (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
+    Host["AI 宿主 (Claude / Cursor / WorkBuddy / DSH / HTTP)"] -->|stdio 或 Streamable HTTP| Auth["零信任网关 (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
     Auth --> Server["FastMCP 4.x 服务端 (7 个原子只读工具 + OTel + 载荷守卫)"]
     Catalog["layers.yaml 图层目录"] --> Server
     Server -->|高并发运营矢量| PG["PostGIS 3.6 适配层 (PgBouncer SET LOCAL + Fail-Closed RLS)"]
@@ -56,15 +56,20 @@ flowchart LR
 # 零配置直连：直接指向你的 GeoParquet / COG / STAC 目录
 uvx geo-readonly-mcp --data-dir /path/to/spatial_data --transport stdio
 
-# 或安装后一键生成 layers.yaml 并自动写入 Cursor / Claude Desktop 配置：
+# 或安装后一键生成 layers.yaml 并自动写入 Cursor / Claude Desktop / WorkBuddy / DSH 配置：
 pip install geo-readonly-mcp
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client workbuddy --dry-run
+geo-readonly-mcp init --data-dir /path/to/spatial_data --client dsh --dry-run
 # 一键体检（校验环境、DuckDB 扩展与 GDAL 安全加固）：
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 ```
 
-> **Claude Desktop `.mcpb` 一键包**：可在 GitHub Releases 下载 `geo-readonly-mcp.mcpb`，基于 `.mcpb` v0.4 的 `uv` 运行时实现桌面端双击安装（无需预打包 `venv`）。
+> **Claude Desktop `.mcpb` / 腾讯 WorkBuddy / DeepSeek Harness (DSH) 一键包**：
+> - Claude Desktop：在 GitHub Releases 下载 `geo-readonly-mcp.mcpb` 双击安装；
+> - 腾讯 WorkBuddy：下载 Release 中的 `geo-readonly-mcp-workbuddy-connector.zip`（源码位于 [integrations/workbuddy/](integrations/workbuddy/README.md)）或使用 `config/workbuddy_mcp_config.json`；
+> - DeepSeek Harness (DSH)：通过 `dsh plugin --profile web add` 安装 [integrations/dsh/](integrations/dsh/README.md) Cordis Bundle（工具命名空间 `mcp__geo_readonly__*`）。
 
 ### 方式二：本地运行 InSAR 完整实践案例
 

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +22,7 @@ class GeoMCPSettings(BaseSettings):
     duckdb_path: Path = Field(default=_PROJECT_ROOT / "data" / "readonly" / "operational.duckdb")
     duckdb_extension_dir: Path = Field(default=_PROJECT_ROOT / ".duckdb_extensions")
     layers_config: Optional[Path] = Field(default=None)
+    data_dir: Optional[Path] = Field(default=None)
     spill_dir: Path = Field(default=Path("/tmp/geo_mcp_spill"))
     handle_store_dir: Path = Field(default=Path("/tmp/geo_mcp_handles"))
 
@@ -58,3 +59,17 @@ class GeoMCPSettings(BaseSettings):
     default_min_k: int = Field(default=5)
     handle_ttl_seconds: int = Field(default=1800)
     protocol_version: str = Field(default="2026-07-28")
+
+    @field_validator("layers_config", "data_dir", "postgis_dsn", "raster_egress_proxy", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    @field_validator("default_stdio_tenant", mode="before")
+    @classmethod
+    def _empty_tenant_to_default(cls, v: Any) -> Any:
+        if isinstance(v, str) and not v.strip():
+            return "tenant_bj_metro"
+        return v

@@ -1,0 +1,36 @@
+{
+  "name": "geo-readonly-mcp",
+  "version": "0.4.0",
+  "displayName": "只读空间分析 MCP",
+  "displayNameEn": "Geo Read-Only MCP",
+  "description": "面向 PostGIS 3.6、DuckDB 2.0、GeoParquet、H3 六边形网格与 COG/STAC 遥感栅格的生产级轻量只读空间分析连接器，内置多租户 RLS 隔离、WGS84 测地线量算与五级载荷压缩。",
+  "descriptionEn": "Production-grade read-only geospatial MCP connector for PostGIS 3.6, DuckDB 2.0, GeoParquet, H3 hexagons, and COG/STAC rasters with tenant RLS isolation, WGS84 geodesy, and 5-tier payload compression.",
+  "author": "HYNCM",
+  "homepage": "https://github.com/HYNCM/geo-readonly-mcp",
+  "license": "Apache-2.0",
+  "minWorkbuddyVersion": "4.24.0",
+  "tags": [
+    "gis",
+    "geospatial",
+    "postgis",
+    "duckdb",
+    "h3",
+    "cog",
+    "stac",
+    "readonly"
+  ],
+  "examples": [
+    {
+      "title": "发现空间图层并检查坐标系",
+      "prompt": "调用 catalog_discover_layers 列出当前可用的空间矢量、H3 湖仓与遥感栅格图层，并说明它们的坐标系、历元和垂直基准。"
+    },
+    {
+      "title": "周边要素检索与 H3 区域聚合",
+      "prompt": "查询东经 116.65、北纬 39.92 附近 3 公里内的监测点（vector_query_nearby），并在该区域按 H3 六边形聚合统计沉降速率分布（h3_aggregate_region）。"
+    },
+    {
+      "title": "遥感 COG 元数据检视与分区统计",
+      "prompt": "先用 raster_inspect_stac_cog 零下载检视栅格波段与分辨率，再对指定 5 平方公里 AOI 执行 H3 分区统计（raster_zonal_stats_h3）。"
+    }
+  ]
+}

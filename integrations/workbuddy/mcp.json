@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "geo-readonly-mcp": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "geo-readonly-mcp",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "GEO_MCP_DATA_DIR": "${GEO_MCP_DATA_DIR}",
+        "GEO_MCP_LAYERS_CONFIG": "${GEO_MCP_LAYERS_CONFIG}",
+        "GEO_MCP_DEFAULT_STDIO_TENANT": "${GEO_MCP_DEFAULT_STDIO_TENANT}",
+        "GEO_MCP_POSTGIS_DSN": "${GEO_MCP_POSTGIS_DSN}",
+        "PROJ_NETWORK": "OFF",
+        "GDAL_SKIP": "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4"
+      },
+      "description": "Lightweight read-only spatial MCP server (PostGIS/DuckDB/H3/COG/STAC)"
+    }
+  }
+}

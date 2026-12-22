@@ -1,0 +1,18 @@
+- insert:
+    - id: mcp-geo-readonly
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: geo_readonly
+        transport: stdio
+        command: uvx
+        args:
+          - geo-readonly-mcp
+          - --data-dir
+          - /path/to/spatial_data
+          - --transport
+          - stdio
+        env:
+          GEO_MCP_DEFAULT_STDIO_TENANT: "tenant_bj_metro"
+          PROJ_NETWORK: "OFF"
+          GDAL_SKIP: "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KMLSuperOverlay,HDF4"
+        toolCallTimeoutMs: 120000
