@@ -1,0 +1,134 @@
+# 农业指数保险与旱情遥感核查（河南周口）图层配置
+layers:
+  - layer_id: agromet_stations
+    title: Zhoukou Public Agromet & Soil Moisture Stations (Shared)
+    source_type: vector
+    backend: geoparquet
+    uri_or_table: "${DATA_DIR}/agromet_stations.parquet"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: station_id
+    name_column: name
+    type_column: station_type
+    risk_column: drought_risk
+    value_column: soil_moisture_pct
+    elevation_column: elevation_m
+    vertical_datum_column: vertical_datum
+    lon_column: lon
+    lat_column: lat
+    geom_column: geom
+    tenant_column: null
+    group_columns: [station_type, drought_risk]
+    h3_columns:
+      9: h3_r9
+    fields:
+      - station_id
+      - name
+      - station_type
+      - drought_risk
+      - soil_moisture_pct
+      - elevation_m
+
+  - layer_id: insured_farmland_parcels
+    title: Insured Farmland Parcels (Multi-Tenant Policy Boundaries)
+    source_type: vector
+    backend: geoparquet
+    uri_or_table: "${DATA_DIR}/insured_farmland_parcels.parquet"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 10
+    geometry_type: polygon
+    id_column: parcel_id
+    name_column: parcel_name
+    type_column: crop_type
+    geom_column: geom
+    tenant_column: insurer_tenant_id
+    group_columns: [crop_type, county_name]
+    fields:
+      - parcel_id
+      - parcel_name
+      - crop_type
+      - county_name
+      - insured_area_mu
+
+  - layer_id: crop_ndvi_samples
+    title: Crop Phenology & NDVI Sample Points (2026-05-12)
+    source_type: lakehouse
+    backend: geoparquet
+    uri_or_table: "${DATA_DIR}/crop_ndvi_samples.parquet"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "1985 National Height Datum (Qingdao)"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 9
+    geometry_type: point
+    id_column: sample_id
+    value_column: ndvi
+    elevation_column: elevation_m
+    vertical_datum_column: vertical_datum
+    lon_column: lon
+    lat_column: lat
+    geom_column: geom
+    tenant_column: insurer_tenant_id
+    group_columns: [observed_date]
+    h3_columns:
+      7: h3_r7
+      9: h3_r9
+      11: h3_r11
+      12: h3_r12
+    fields:
+      - sample_id
+      - ndvi
+      - soil_moisture_pct
+      - elevation_m
+      - observed_date
+      - h3_r7
+      - h3_r9
+      - h3_r11
+      - h3_r12
+
+  - layer_id: sentinel2_ndvi_cog
+    title: Sentinel-2 L2A 10m NDVI + SCL Cloud Mask COG (UTM 50N)
+    source_type: raster
+    backend: cog
+    uri_or_table: "${DATA_DIR}/sentinel2_ndvi_cog.tif"
+    crs: EPSG:32650
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "N/A"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 10
+    geometry_type: raster
+    fields:
+      - "band_1:ndvi"
+      - "band_2:scl_mask"
+
+  - layer_id: soil_moisture_cog
+    title: Regional Surface Soil Moisture (%) COG
+    source_type: raster
+    backend: cog
+    uri_or_table: "${DATA_DIR}/soil_moisture_cog.tif"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    vertical_datum: "N/A"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 10
+    geometry_type: raster
+    fields:
+      - "band_1:soil_moisture_pct"
+
+  - layer_id: stac_catalog
+    title: Zhoukou Drought Monitoring STAC 1.1 ItemCollection
+    source_type: stac
+    backend: stac_catalog
+    uri_or_table: "${DATA_DIR}/stac_catalog.json"
+    crs: EPSG:4326
+    crs_epoch: "CGCS2000 (ITRF97@2000.0)"
+    bbox_wgs84: [114.60, 33.40, 115.00, 33.65]
+    recommended_h3_res: 10
+    geometry_type: raster

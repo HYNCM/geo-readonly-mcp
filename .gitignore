@@ -25,3 +25,7 @@ htmlcov/
 # Generated sample data (recreated via scripts/generate_sample_data.py)
 data/readonly/*
 !data/readonly/.gitkeep
+
+# Generated example data & scratch dirs (recreated via examples/*/generate_data.py)
+examples/*/data/
+examples/*/.tmp_*/
