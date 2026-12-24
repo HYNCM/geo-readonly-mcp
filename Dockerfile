@@ -25,7 +25,7 @@ COPY scripts ./scripts
 COPY config ./config
 
 LABEL org.opencontainers.image.source="https://github.com/HYNCM/geo-readonly-mcp" \
-      org.opencontainers.image.description="Lightweight Read-Only Spatial MCP Server (PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/Rasterio)" \
+      org.opencontainers.image.description="Lightweight Read-Only Spatial MCP Server (PostGIS 3.7 / DuckDB 2.0 + H3 + GDAL/Rasterio)" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 ENV PATH="/opt/venv/bin:$PATH" \

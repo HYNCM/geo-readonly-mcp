@@ -1,4 +1,4 @@
-"""Items 3 & 4: PostGIS 3.6 kernel-level read-only SQL & PgBouncer SET LOCAL RLS adapter."""
+"""Items 3 & 4: PostGIS 3.7 kernel-level read-only SQL & PgBouncer SET LOCAL RLS adapter."""
 
 from __future__ import annotations
 
@@ -87,7 +87,7 @@ async def test_postgis_engine_uses_readonly_transaction_and_set_local():
         radius_m=1500.0,
         tenant_id="tenant_bj_metro",
     )
-    assert res["engine"] == "postgis_3_6"
+    assert res["engine"] == "postgis_3_7"
     assert res["count"] == 1
     assert any("SET LOCAL statement_timeout" in s[0] for s in executed_stmts)
     assert any("app.current_tenant" in s[0] and s[1] == ("tenant_bj_metro",) for s in executed_stmts)

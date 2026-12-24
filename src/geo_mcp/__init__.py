@@ -11,4 +11,4 @@ os.environ.setdefault("GDAL_SKIP", "VRT,GTI,MEM,PDF,WMS,WFS,WCS,OAPIF,OGCAPI,KML
 os.environ.setdefault("GDAL_DRIVER_PATH", "disable")
 os.environ.setdefault("CPL_ENABLE_PATH_TRAVERSAL_DETECTION", "YES")
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"

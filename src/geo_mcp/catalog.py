@@ -57,13 +57,13 @@ class LayerConfig(BaseModel):
     vertical_datum_column: Optional[str] = None
     lon_column: Optional[str] = "lon"
     lat_column: Optional[str] = "lat"
-    geom_column: str = "geom"
+    geom_column: Optional[str] = "geom"
     geog_column: Optional[str] = None
     tenant_column: Optional[str] = "tenant_id"
     group_columns: List[str] = Field(default_factory=list)
     h3_columns: Dict[int, str] = Field(default_factory=dict)
 
-    # Optional PostGIS 3.6 views
+    # Optional PostGIS 3.7 views
     postgis_view: Optional[str] = None
     postgis_subdivided_view: Optional[str] = None
 

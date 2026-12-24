@@ -26,7 +26,7 @@ class GeoMCPSettings(BaseSettings):
     spill_dir: Path = Field(default=Path("/tmp/geo_mcp_spill"))
     handle_store_dir: Path = Field(default=Path("/tmp/geo_mcp_handles"))
 
-    # Optional PostGIS 3.6 read-only replica DSN
+    # Optional PostGIS 3.7 read-only replica DSN
     postgis_dsn: Optional[str] = Field(default=None)
 
     # Security & SSRF

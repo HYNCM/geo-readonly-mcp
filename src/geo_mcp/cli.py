@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import duckdb
 import rasterio
 import yaml
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 
 from geo_mcp.catalog import LayerConfig, load_layers_catalog
 from geo_mcp.config import GeoMCPSettings
@@ -112,7 +112,7 @@ def _inspect_parquet(
                 geom_col = c
                 break
         if not geom_col:
-            geom_col = _first_matching(cols, ["geom", "geometry"]) or "geom"
+            geom_col = _first_matching(cols, ["geom", "geometry"])
 
         tenant_col = _first_matching(cols, [default_tenant_col.lower(), "tenant_id", "org_id"])
 
@@ -129,12 +129,16 @@ def _inspect_parquet(
                 if 3 <= res <= 12:
                     h3_cols[res] = c
 
-        has_geom_col = any("GEOMETRY" in col_types.get(c, "") or c.lower() in {"geom", "geometry"} for c in cols)
+        has_geom_col = geom_col is not None
+        is_blob_geom = bool(
+            geom_col and "BLOB" in col_types.get(geom_col, "") and "GEOMETRY" not in col_types.get(geom_col, "")
+        )
+        geom_sql = f"ST_GeomFromWKB({geom_col})" if is_blob_geom else geom_col
         geometry_type = "polygon" if (not lon_col and not lat_col and has_geom_col) else "point"
-        if has_geom_col and geom_col in cols:
+        if has_geom_col and geom_sql:
             try:
                 gtype_row = con.execute(
-                    f"SELECT ST_GeometryType({geom_col}) FROM read_parquet('{escaped_path}') "
+                    f"SELECT ST_GeometryType({geom_sql}) FROM read_parquet('{escaped_path}') "
                     f"WHERE {geom_col} IS NOT NULL LIMIT 1"
                 ).fetchone()
                 if gtype_row and gtype_row[0] is not None:
@@ -146,6 +150,25 @@ def _inspect_parquet(
             except duckdb.Error:
                 pass
         source_type = "lakehouse" if h3_cols else "vector"
+
+        crs_str = "EPSG:4326"
+        src_crs: Optional[CRS] = None
+        try:
+            meta_row = con.execute(
+                f"SELECT value FROM parquet_kv_metadata('{escaped_path}') WHERE key = 'geo' LIMIT 1"
+            ).fetchone()
+            if meta_row and meta_row[0] is not None:
+                raw_geo = meta_row[0].decode("utf-8") if isinstance(meta_row[0], (bytes, bytearray)) else str(meta_row[0])
+                geo_meta = json.loads(raw_geo)
+                primary_col = geo_meta.get("primary_column") or geom_col
+                col_meta = (geo_meta.get("columns") or {}).get(primary_col or "", {})
+                crs_obj = col_meta.get("crs")
+                if isinstance(crs_obj, dict):
+                    src_crs = CRS.from_json_dict(crs_obj)
+                    epsg = src_crs.to_epsg()
+                    crs_str = f"EPSG:{epsg}" if epsg else (src_crs.name or "EPSG:4326")
+        except Exception:
+            src_crs = None
 
         bbox_col = _first_matching(cols, ["bbox"])
         bbox_wgs84 = [-180.0, -90.0, 180.0, 90.0]
@@ -163,16 +186,23 @@ def _inspect_parquet(
             ).fetchone()
             if row and all(v is not None for v in row):
                 bbox_wgs84 = [round(float(v), 5) for v in row]
-        elif has_geom_col and geom_col in cols:
+        elif has_geom_col and geom_sql:
             try:
                 row = con.execute(
-                    f"SELECT MIN(ST_XMin({geom_col})), MIN(ST_YMin({geom_col})), "
-                    f"MAX(ST_XMax({geom_col})), MAX(ST_YMax({geom_col})) "
+                    f"SELECT MIN(ST_XMin({geom_sql})), MIN(ST_YMin({geom_sql})), "
+                    f"MAX(ST_XMax({geom_sql})), MAX(ST_YMax({geom_sql})) "
                     f"FROM read_parquet('{escaped_path}')"
                 ).fetchone()
                 if row and all(v is not None for v in row):
                     bbox_wgs84 = [round(float(v), 5) for v in row]
             except duckdb.Error:
+                pass
+
+        if src_crs is not None and src_crs.to_epsg() != 4326 and bbox_wgs84 != [-180.0, -90.0, 180.0, 90.0]:
+            try:
+                wgs_bounds = Transformer.from_crs(src_crs, "EPSG:4326", always_xy=True).transform_bounds(*bbox_wgs84)
+                bbox_wgs84 = [round(float(v), 5) for v in wgs_bounds]
+            except Exception:
                 pass
 
         fields = [
@@ -187,7 +217,7 @@ def _inspect_parquet(
             "source_type": source_type,
             "backend": "geoparquet",
             "uri_or_table": str(file_path.resolve()),
-            "crs": "EPSG:4326",
+            "crs": crs_str,
             "bbox_wgs84": bbox_wgs84,
             "geometry_type": geometry_type,
             "id_column": id_col,
@@ -334,7 +364,13 @@ def _default_client_config_path(client: str) -> Path:
     return Path.home() / ".config" / "Claude" / "claude_desktop_config.json"
 
 
-def _build_client_entry(client: str, transport: str, config_ref: str, url: str) -> Dict[str, Any]:
+def _build_client_entry(
+    client: str,
+    transport: str,
+    config_ref: str,
+    url: str,
+    resolve_command: bool = True,
+) -> Dict[str, Any]:
     if client == "dsh":
         if transport == "streamable-http":
             return {
@@ -391,9 +427,14 @@ def _build_client_entry(client: str, transport: str, config_ref: str, url: str) 
             "url": url,
             "headers": {"Authorization": "Bearer ${GEO_MCP_TOKEN}"},
         }
+    cmd = (shutil.which("uvx") or "uvx") if resolve_command else "uvx"
     return {
-        "command": "uvx",
+        "command": cmd,
         "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
+        "env": {
+            "PROJ_NETWORK": "OFF",
+            "GDAL_SKIP": _GDAL_SKIP_DEFAULT,
+        },
     }
 
 
@@ -493,6 +534,11 @@ def run_init(argv: List[str]) -> int:
         action="store_true",
         help="Print merged client config to stdout without modifying files",
     )
+    parser.add_argument(
+        "--no-resolve-command",
+        action="store_true",
+        help="Keep bare 'uvx' instead of resolving its absolute path for Cursor/Claude Desktop",
+    )
     args = parser.parse_args(argv)
 
     if args.output == "-" and args.client:
@@ -551,7 +597,13 @@ def run_init(argv: List[str]) -> int:
         )
         return _merge_dsh_patch(target_path, dsh_entry, args.dry_run, info_stream)
 
-    entry = _build_client_entry(args.client or "cursor", args.transport, config_ref, args.url)
+    entry = _build_client_entry(
+        args.client or "cursor",
+        args.transport,
+        config_ref,
+        args.url,
+        resolve_command=not args.no_resolve_command,
+    )
     snippet = {"mcpServers": {"geo-readonly-mcp": entry}}
 
     if args.client:

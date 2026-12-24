@@ -152,7 +152,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         if is_pg_only and ctx.postgis is None:
             raise ToolError(f"Layer '{layer}' uses backend 'postgis_view' but GEO_MCP_POSTGIS_DSN is not configured.")
         use_pg = ctx.postgis is not None and (lcfg.postgis_view is not None or is_pg_only)
-        engine_name = "postgis_3_6" if use_pg else "duckdb_locked"
+        engine_name = "postgis_3_7" if use_pg else "duckdb_locked"
 
         with trace_mcp_tool("vector_query_nearby", engine=engine_name, protocol_version=cfg.protocol_version) as span:
             try:
@@ -202,7 +202,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         if is_pg_only and ctx.postgis is None:
             raise ToolError(f"Layer '{layer}' uses backend 'postgis_view' but GEO_MCP_POSTGIS_DSN is not configured.")
         use_pg = ctx.postgis is not None and (lcfg.postgis_view is not None or is_pg_only)
-        engine_name = "postgis_3_6" if use_pg else "duckdb_geoparquet_hilbert"
+        engine_name = "postgis_3_7" if use_pg else "duckdb_geoparquet_hilbert"
 
         with trace_mcp_tool("vector_spatial_summary", engine=engine_name, protocol_version=cfg.protocol_version) as span:
             try:
@@ -465,16 +465,22 @@ def main(argv: Optional[List[str]] = None) -> None:
             if not data_dir.is_dir():
                 print(f"Error: --data-dir is not a directory: {data_dir}", file=sys.stderr)
                 sys.exit(2)
-            layers = build_layers_from_dir(data_dir, ext_dir=cfg.duckdb_extension_dir)
-            if not layers:
-                print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
-                sys.exit(2)
-            auto_dir = Path(tempfile.mkdtemp(prefix="geo_mcp_auto_"))
-            auto_yaml = auto_dir / "layers.yaml"
-            auto_yaml.write_text(yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True), encoding="utf-8")
-            load_layers_catalog(auto_yaml, data_dir)
-            cfg.layers_config = auto_yaml
-            logger.info("Auto-discovered %d layer(s) from %s", len(layers), data_dir)
+            existing_yaml = data_dir / "layers.yaml"
+            if existing_yaml.is_file():
+                load_layers_catalog(existing_yaml, data_dir)
+                cfg.layers_config = existing_yaml
+                logger.info("Loaded existing catalog from %s", existing_yaml)
+            else:
+                layers = build_layers_from_dir(data_dir, ext_dir=cfg.duckdb_extension_dir)
+                if not layers:
+                    print(f"Error: No supported .parquet, .tif/.tiff, or STAC .json files found in {data_dir}", file=sys.stderr)
+                    sys.exit(2)
+                auto_dir = Path(tempfile.mkdtemp(prefix="geo_mcp_auto_"))
+                auto_yaml = auto_dir / "layers.yaml"
+                auto_yaml.write_text(yaml.safe_dump({"layers": layers}, sort_keys=False, allow_unicode=True), encoding="utf-8")
+                load_layers_catalog(auto_yaml, data_dir)
+                cfg.layers_config = auto_yaml
+                logger.info("Auto-discovered %d layer(s) from %s", len(layers), data_dir)
     if args.transport == "stdio":
         mcp, _ = create_server(cfg)
         mcp.run(transport="stdio", show_banner=False)

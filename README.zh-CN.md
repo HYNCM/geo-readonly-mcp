@@ -9,7 +9,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 
-**生产级、配置驱动的轻量只读空间 MCP（Model Context Protocol）服务端**，基于 **PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/Rasterio + exactextract** 构建（遵循 **MCP `2026-07-28`** 无状态规范与 **FastMCP 4.x**）。
+**生产级、配置驱动的轻量只读空间 MCP（Model Context Protocol）服务端**，基于 **PostGIS 3.7 / DuckDB 2.0 + H3 + GDAL/Rasterio + exactextract** 构建（遵循 **MCP `2026-07-28`** 无状态规范与 **FastMCP 4.x**）。
 
 它不把自由 SQL 或动辄数十万 Token 的原始 GeoJSON 塞进大模型上下文，而是收敛为 **7 个窄领域原子只读工具**，在**数据库与引擎内核层强制实施只读与多租户隔离**，通过 **64 位 H3 网格**打通矢量与栅格，并支持通过 **`layers.yaml`** 零代码接入你自己的空间数据。
 
@@ -40,7 +40,7 @@ flowchart LR
     Host["AI 宿主 (Claude / Cursor / WorkBuddy / DSH / HTTP)"] -->|stdio 或 Streamable HTTP| Auth["零信任网关 (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
     Auth --> Server["FastMCP 4.x 服务端 (7 个原子只读工具 + OTel + 载荷守卫)"]
     Catalog["layers.yaml 图层目录"] --> Server
-    Server -->|高并发运营矢量| PG["PostGIS 3.6 适配层 (PgBouncer SET LOCAL + Fail-Closed RLS)"]
+    Server -->|高并发运营矢量| PG["PostGIS 3.7 适配层 (PgBouncer SET LOCAL + Fail-Closed RLS)"]
     Server -->|湖仓 / 本地回退| Duck["锁定 DuckDB 2.0 沙箱 (Hilbert GeoParquet + H3 UBIGINT + lock_configuration)"]
     Server -->|窗口化 COG / STAC| Raster["加固 GDAL/Rasterio + exactextract (SSRF 校验 + 驱动白名单 + SCL 掩膜)"]
     Server -->|大结果集句柄| Handles["geo://results/{handle_id} 存储 (租户绑定 + TTL)"]
@@ -91,12 +91,15 @@ python3.12 -m venv .venv
 GEO_MCP_OAUTH_REQUIRED=true .venv/bin/python -m geo_mcp.server --transport streamable-http --host 127.0.0.1 --port 8080
 ```
 
-### 方式三：Docker 与 GHCR（`PostGIS 3.6 + PgBouncer + MCP`）
+### 方式三：Docker 与 GHCR（`PostGIS 3.7 + PgBouncer + MCP`）
 
 ```bash
 docker pull ghcr.io/hyncm/geo-readonly-mcp:latest
-# 或一键拉起完整栈（PostGIS 3.6 + PgBouncer + 自动导入样本数据）：
+# 或一键拉起完整栈（PostGIS 3.7 + PgBouncer + 自动导入样本数据）：
 docker compose up --build
+# 已有 PostGIS 3.7.0 容器升级至 3.7.1：
+# docker compose pull postgis && docker compose up -d postgis
+# （若存在跨极地/±180° 经线的 geography 索引，按 3.7.1 说明执行 REINDEX。）
 ```
 
 ---
@@ -135,8 +138,8 @@ layers:
 | 工具名称 | 执行引擎 | 核心能力与硬性护栏 |
 |---|---|---|
 | `catalog_discover_layers` | `LayersCatalog` | 列出配置的矢量、湖仓、栅格与 STAC 图层（含 CRS、历元、垂直基准与 `ttlMs`）。 |
-| `vector_query_nearby` | PostGIS 3.6 / DuckDB | 基于 WGS84 椭球面精确距离（米）检索周边要素（`radius_m <= 50,000`、`limit <= 100`，默认不返几何）。 |
-| `vector_spatial_summary` | PostGIS 3.6 / DuckDB | AOI 合法性修复（`make_valid`）、椭球面积量算、分组统计与 `geo://results/{id}` 句柄。 |
+| `vector_query_nearby` | PostGIS 3.7 / DuckDB | 基于 WGS84 椭球面精确距离（米）检索周边要素（`radius_m <= 50,000`、`limit <= 100`，默认不返几何）。 |
+| `vector_spatial_summary` | PostGIS 3.7 / DuckDB | AOI 合法性修复（`make_valid`）、椭球面积量算、分组统计与 `geo://results/{id}` 句柄。 |
 | `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` 高速聚合、`auto` 动态分辨率（50–350 格）、Polyfill 熔断、空间 k-匿名、15 位 hex 输出。 |
 | `raster_inspect_stac_cog` | GDAL / Rasterio | 零像元下载检视 COG/STAC 元数据、波段、NoData 与金字塔概览。 |
 | `raster_zonal_stats_h3` | GDAL + `exactextract` | 窗口化覆盖率加权分区统计（`AOI <= 25 km²`、H3 8–12 级）与 SCL 云/失相干掩膜剔除。 |

@@ -114,6 +114,24 @@ class DuckDBEngine:
             return "bbox.xmin <= ? AND bbox.xmax >= ? AND bbox.ymin <= ? AND bbox.ymax >= ? AND "
         return ""
 
+    def _geom_expr(self, lcfg: LayerConfig) -> str:
+        """Resolve a DuckDB GEOMETRY expression from geom_column (GEOMETRY or WKB BLOB) or lon/lat."""
+        cols = self._layer_columns(lcfg)
+        if lcfg.geom_column and (not cols or lcfg.geom_column in cols):
+            ctype = cols.get(lcfg.geom_column, "")
+            if "BLOB" in ctype and "GEOMETRY" not in ctype:
+                return f"ST_GeomFromWKB({lcfg.geom_column})"
+            return lcfg.geom_column
+        if (
+            lcfg.lon_column
+            and lcfg.lat_column
+            and (not cols or (lcfg.lon_column in cols and lcfg.lat_column in cols))
+        ):
+            return f"ST_Point({lcfg.lon_column}, {lcfg.lat_column})"
+        raise SpatialValidationError(
+            f"Layer '{lcfg.layer_id}' has neither geom_column '{lcfg.geom_column}' nor lon/lat columns."
+        )
+
     def _xy_exprs(self, lcfg: LayerConfig) -> Tuple[str, str]:
         """Resolve (lon_expr, lat_expr) from scalar columns or GEOMETRY centroid."""
         cols = self._layer_columns(lcfg)
@@ -123,13 +141,10 @@ class DuckDBEngine:
             and (not cols or (lcfg.lon_column in cols and lcfg.lat_column in cols))
         ):
             return lcfg.lon_column, lcfg.lat_column
-        if cols and lcfg.geom_column not in cols:
-            raise SpatialValidationError(
-                f"Layer '{lcfg.layer_id}' has neither lon/lat columns nor geom_column '{lcfg.geom_column}'."
-            )
+        geom_expr = self._geom_expr(lcfg)
         return (
-            f"ST_X(ST_Centroid({lcfg.geom_column}))",
-            f"ST_Y(ST_Centroid({lcfg.geom_column}))",
+            f"ST_X(ST_Centroid({geom_expr}))",
+            f"ST_Y(ST_Centroid({geom_expr}))",
         )
 
     @staticmethod
@@ -195,7 +210,7 @@ class DuckDBEngine:
             engine_label = {
                 "duckdb_table": "postgis_or_duckdb",
                 "geoparquet": "duckdb_geoparquet",
-                "postgis_view": "postgis_3_6",
+                "postgis_view": "postgis_3_7",
                 "cog": "gdal_rasterio",
             }.get(lcfg.backend, lcfg.backend)
 
@@ -361,13 +376,15 @@ class DuckDBEngine:
         minx, miny, maxx, maxy = [round(v, 5) for v in geom.bounds]
         wkt_str = geom.wkt
 
+        geom_expr = self._geom_expr(lcfg)
+
         if lcfg.geometry_type == "polygon":
             name_col = lcfg.name_column or lcfg.id_column
             type_col = lcfg.type_column or "'all'"
             sql = f"""
-                SELECT {lcfg.id_column}, {name_col}, {type_col}, ST_AsWKB({lcfg.geom_column}) AS geom_wkb
+                SELECT {lcfg.id_column}, {name_col}, {type_col}, ST_AsWKB({geom_expr}) AS geom_wkb
                 FROM {src}
-                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+                WHERE ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
             """
             assert_safe_sql_template(sql)
             with self._lock:
@@ -426,7 +443,7 @@ class DuckDBEngine:
                 ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_velocity
             FROM {src}
             WHERE {bbox_filter}
-              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+              ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
             GROUP BY 1
             ORDER BY cnt DESC
         """
@@ -436,7 +453,7 @@ class DuckDBEngine:
             SELECT {lcfg.id_column}, {x_expr}, {y_expr}, {val_col}, {elev_col}, {vdatum_col}
             FROM {src}
             WHERE {bbox_filter}
-              ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+              ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
             ORDER BY {val_col} ASC
             LIMIT 500
         """
@@ -536,6 +553,7 @@ class DuckDBEngine:
         wkt_str = geom.wkt
         bbox_filter = self._bbox_filter(lcfg)
         tenant_clause, tenant_params = self._tenant_sql(lcfg, resolved_tenant)
+        geom_expr = self._geom_expr(lcfg)
         x_expr, y_expr = (None, None) if lcfg.h3_columns else self._xy_exprs(lcfg)
         params: List[Any] = (
             [maxx, minx, maxy, miny, wkt_str, *tenant_params]
@@ -572,7 +590,7 @@ class DuckDBEngine:
                     ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_vel
                 FROM {src}
                 WHERE {bbox_filter}
-                  ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+                  ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
                 GROUP BY 1
             """
             assert_safe_sql_template(sql)
@@ -600,7 +618,7 @@ class DuckDBEngine:
                     SELECT {src_col} AS h3_uint, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
                 """
                 assert_safe_sql_template(sql)
                 with self._lock:
@@ -616,7 +634,7 @@ class DuckDBEngine:
                     SELECT {y_expr}, {x_expr}, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({lcfg.geom_column}, ST_GeomFromText(?)){tenant_clause}
+                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
                     LIMIT 500000
                 """
                 assert_safe_sql_template(sql)

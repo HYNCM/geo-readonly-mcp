@@ -19,7 +19,7 @@ from rasterio.transform import from_origin
 
 from geo_mcp.config import GeoMCPSettings
 from geo_mcp.engines.raster_engine import RasterEngine, build_gdal_env_options
-from geo_mcp.security.ssrf import SecurityViolationError, validate_remote_redirects
+from geo_mcp.security.ssrf import SecurityViolationError, validate_dns_and_ip, validate_remote_redirects
 from geo_mcp.server import create_server
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -216,3 +216,28 @@ layers:
                 assert abs(cell["mean"] - (-30.0)) <= 0.3
     finally:
         ctx.duckdb.close()
+
+
+def test_ssrf_blocks_ipv6_transition_addresses():
+    blocked_targets = [
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::10.0.0.1",
+        "2002:7f00:0001::",
+        "2001:0000:4136:e378:8000:63bf:f5ff:fffe",
+        "2001:4860::5efe:169.254.169.254",
+    ]
+    for target in blocked_targets:
+        with pytest.raises(SecurityViolationError):
+            validate_dns_and_ip(target)
+
+    with patch(
+        "geo_mcp.security.ssrf.socket.getaddrinfo",
+        return_value=[(10, 1, 6, "", ("64:ff9b::169.254.169.254", 0, 0, 0))],
+    ):
+        with pytest.raises(SecurityViolationError, match="SSRF"):
+            validate_dns_and_ip("tricky-nat64.example.org")
+
+    assert validate_dns_and_ip("2001:4860:4860::8888") == ["2001:4860:4860::8888"]
+    assert validate_dns_and_ip("93.184.216.34") == ["93.184.216.34"]

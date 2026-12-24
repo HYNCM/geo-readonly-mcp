@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-geo-readonly",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DeepSeek Harness (DSH) Cordis bundle for geo-readonly-mcp: read-only PostGIS 3.6, DuckDB 2.0, GeoParquet, H3, and COG/STAC spatial analysis.",
   "license": "Apache-2.0",
   "author": "HYNCM",

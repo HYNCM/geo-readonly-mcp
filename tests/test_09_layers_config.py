@@ -415,3 +415,146 @@ def test_server_main_data_dir_no_stdout(settings, tmp_path, capsys):
     assert captured_cfg["cfg"].layers_config is not None
     assert captured_cfg["cfg"].layers_config.exists()
     mock_mcp.run.assert_called_once_with(transport="stdio", show_banner=False)
+
+
+async def test_plain_lon_lat_and_wkb_blob_parquet_byod(settings, tmp_path):
+    user_dir = tmp_path / "mixed_pq"
+    user_dir.mkdir()
+    lonlat_pq = user_dir / "lonlat_only.parquet"
+    blob_pq = user_dir / "wkb_blob.parquet"
+    src_pq = settings.readonly_data_dir / "insar_ps_points.parquet"
+
+    con = duckdb.connect(config={"extension_directory": str(settings.duckdb_extension_dir)})
+    try:
+        con.execute("LOAD spatial;")
+        con.execute(
+            f"COPY (SELECT point_id AS id, lon, lat, velocity_mm_yr AS value "
+            f"FROM read_parquet('{src_pq}') LIMIT 1000) TO '{lonlat_pq}' (FORMAT parquet)"
+        )
+        con.execute(
+            f"COPY (SELECT point_id AS id, velocity_mm_yr AS value, ST_AsWKB(geom)::BLOB AS geometry "
+            f"FROM read_parquet('{src_pq}') LIMIT 1000) TO '{blob_pq}' (FORMAT parquet)"
+        )
+    finally:
+        con.close()
+
+    gen_yaml = tmp_path / "mixed_layers.yaml"
+    rc = run_init(["--data-dir", str(user_dir), "--output", str(gen_yaml)])
+    assert rc == 0
+
+    parsed = yaml.safe_load(gen_yaml.read_text(encoding="utf-8"))
+    by_id = {layer["layer_id"]: layer for layer in parsed["layers"]}
+    assert by_id["lonlat_only"]["geom_column"] is None
+    assert by_id["wkb_blob"]["geom_column"] == "geometry"
+
+    byod_settings = GeoMCPSettings(
+        readonly_data_dir=tmp_path / "empty",
+        duckdb_path=tmp_path / "none.duckdb",
+        duckdb_extension_dir=settings.duckdb_extension_dir,
+        layers_config=gen_yaml,
+        spill_dir=tmp_path / "spill",
+        handle_store_dir=tmp_path / "handles",
+    )
+    mcp, ctx = create_server(byod_settings)
+    try:
+        async with Client(mcp) as client:
+            cat = (await client.call_tool("catalog_discover_layers", {})).data
+            assert cat["total_matched"] == 2
+
+            for lid in ("lonlat_only", "wkb_blob"):
+                bx0, by0, bx1, by1 = by_id[lid]["bbox_wgs84"]
+                cx, cy = round((bx0 + bx1) / 2.0, 5), round((by0 + by1) / 2.0, 5)
+
+                nearby = (
+                    await client.call_tool(
+                        "vector_query_nearby",
+                        {"layer": lid, "lon": cx, "lat": cy, "radius_m": 25000},
+                    )
+                ).data
+                assert nearby["count"] >= 1
+
+                aoi = {
+                    "type": "Polygon",
+                    "coordinates": [[[bx0, by0], [bx1, by0], [bx1, by1], [bx0, by1], [bx0, by0]]],
+                }
+                summary = (
+                    await client.call_tool(
+                        "vector_spatial_summary",
+                        {"layer": lid, "aoi_geojson": aoi},
+                    )
+                ).data
+                assert summary["total_matched"] >= 1
+
+                h3_agg = (
+                    await client.call_tool(
+                        "h3_aggregate_region",
+                        {
+                            "dataset": lid,
+                            "bbox_wgs84": {"min_lon": bx0, "min_lat": by0, "max_lon": bx1, "max_lat": by1},
+                            "min_k": 1,
+                        },
+                    )
+                ).data
+                assert h3_agg["returned_cells"] >= 1
+    finally:
+        ctx.duckdb.close()
+
+
+def test_cli_init_resolves_uvx_and_data_dir_prefers_existing_layers_yaml(settings, tmp_path, capsys):
+    from geo_mcp.server import main as server_main
+
+    user_data = tmp_path / "desktop_data"
+    user_data.mkdir()
+    shutil.copy2(settings.readonly_data_dir / "insar_ps_points.parquet", user_data / "insar_ps_points.parquet")
+
+    claude_cfg = tmp_path / "claude_desktop_config.json"
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_resolved = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "claude-desktop",
+                "--client-config",
+                str(claude_cfg),
+            ]
+        )
+    assert rc_resolved == 0
+    resolved_entry = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["geo-readonly-mcp"]
+    assert resolved_entry["command"] == "/opt/homebrew/bin/uvx"
+    assert resolved_entry["env"]["PROJ_NETWORK"] == "OFF"
+    assert "HDF4" in resolved_entry["env"]["GDAL_SKIP"]
+
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_bare = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "claude-desktop",
+                "--client-config",
+                str(claude_cfg),
+                "--no-resolve-command",
+            ]
+        )
+    assert rc_bare == 0
+    bare_entry = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["geo-readonly-mcp"]
+    assert bare_entry["command"] == "uvx"
+
+    existing_yaml = user_data / "layers.yaml"
+    assert existing_yaml.exists()
+
+    mock_mcp = MagicMock()
+    captured_cfg = {}
+
+    def fake_create_server(cfg, http_mode=False):
+        captured_cfg["cfg"] = cfg
+        return mock_mcp, MagicMock()
+
+    capsys.readouterr()
+    with patch("geo_mcp.server.create_server", side_effect=fake_create_server):
+        server_main(["--transport", "stdio", "--data-dir", str(user_data)])
+
+    assert capsys.readouterr().out == ""
+    assert captured_cfg["cfg"].layers_config == existing_yaml
+    mock_mcp.run.assert_called_once_with(transport="stdio", show_banner=False)

@@ -11,7 +11,7 @@ English | [简体中文](README.zh-CN.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](pyproject.toml)
 
-**A production-grade, config-driven, lightweight read-only Spatial MCP Server** built on **PostGIS 3.6 / DuckDB 2.0 + H3 + GDAL/Rasterio + exactextract** (targeting **MCP `2026-07-28`** & **FastMCP 4.x**).
+**A production-grade, config-driven, lightweight read-only Spatial MCP Server** built on **PostGIS 3.7 / DuckDB 2.0 + H3 + GDAL/Rasterio + exactextract** (targeting **MCP `2026-07-28`** & **FastMCP 4.x**).
 
 Instead of dumping raw SQL or megabyte GeoJSON polygons into an LLM's context window, `geo-readonly-mcp` exposes **7 narrow-domain atomic read-only tools**, enforces **kernel-level read-only isolation**, bridges vector & raster data via **64-bit H3 hexagons**, and lets you plug in your own spatial data via **`layers.yaml`** with zero code changes.
 
@@ -42,7 +42,7 @@ flowchart LR
     Host["AI Host (Claude / Cursor / WorkBuddy / DSH / HTTP)"] -->|stdio or Streamable HTTP| Auth["Zero-Trust Layer (Host/Origin 421/403 + OAuth 2.1 + MCP Header -32020)"]
     Auth --> Server["FastMCP 4.x Server (7 Atomic Read-Only Tools + OTel + Payload Guard)"]
     Catalog["layers.yaml Catalog"] --> Server
-    Server -->|Operational Vectors| PG["PostGIS 3.6 Adapter (PgBouncer SET LOCAL + Fail-Closed RLS)"]
+    Server -->|Operational Vectors| PG["PostGIS 3.7 Adapter (PgBouncer SET LOCAL + Fail-Closed RLS)"]
     Server -->|Lakehouse / Local Fallback| Duck["Locked DuckDB 2.0 Sandbox (Hilbert GeoParquet + H3 UBIGINT + lock_configuration)"]
     Server -->|Windowed COG / STAC| Raster["Hardened GDAL/Rasterio + exactextract (SSRF Check + Driver Allowlist + SCL Mask)"]
     Server -->|Out-of-Band Results| Handles["geo://results/{handle_id} Store (Tenant-Bound + TTL)"]
@@ -93,12 +93,15 @@ Start the server:
 GEO_MCP_OAUTH_REQUIRED=true .venv/bin/python -m geo_mcp.server --transport streamable-http --host 127.0.0.1 --port 8080
 ```
 
-### Option 3: Docker & GHCR (`PostGIS 3.6 + PgBouncer + MCP`)
+### Option 3: Docker & GHCR (`PostGIS 3.7 + PgBouncer + MCP`)
 
 ```bash
 docker pull ghcr.io/hyncm/geo-readonly-mcp:latest
-# Or spin up the full stack (PostGIS 3.6 + PgBouncer + auto-seeded InSAR data):
+# Or spin up the full stack (PostGIS 3.7 + PgBouncer + auto-seeded InSAR data):
 docker compose up --build
+# Upgrading an existing PostGIS 3.7.0 container to 3.7.1:
+# docker compose pull postgis && docker compose up -d postgis
+# (If you have geography GiST/SP-GiST/BRIN indexes near poles/±180°, run REINDEX per PostGIS 3.7.1 notes.)
 ```
 
 ---
@@ -137,8 +140,8 @@ Starter templates are included in `config/templates/`:
 | Tool | Engine | Purpose & Guardrails |
 |---|---|---|
 | `catalog_discover_layers` | `LayersCatalog` | List configured vector/lakehouse/raster/STAC layers with CRS, epoch, vertical datum, and `ttlMs`. |
-| `vector_query_nearby` | PostGIS 3.6 / DuckDB | Exact WGS84 spheroidal distance search (`radius_m <= 50,000`, `limit <= 100`, geometry off by default). |
-| `vector_spatial_summary` | PostGIS 3.6 / DuckDB | AOI validation/repair (`make_valid`), geodesic area (`km²`), grouped stats + `geo://results/{id}` handle. |
+| `vector_query_nearby` | PostGIS 3.7 / DuckDB | Exact WGS84 spheroidal distance search (`radius_m <= 50,000`, `limit <= 100`, geometry off by default). |
+| `vector_spatial_summary` | PostGIS 3.7 / DuckDB | AOI validation/repair (`make_valid`), geodesic area (`km²`), grouped stats + `geo://results/{id}` handle. |
 | `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` aggregation, `auto` resolution (50–350 cells), polyfill circuit breaker, k-anonymity, 15-hex output. |
 | `raster_inspect_stac_cog` | GDAL / Rasterio | Zero-pixel-download header, CRS, band, nodata, and overview inspection. |
 | `raster_zonal_stats_h3` | GDAL + `exactextract` | Windowed coverage-weighted zonal stats (`AOI <= 25 km²`, H3 res 8–12) with SCL cloud/decorrelation masking. |

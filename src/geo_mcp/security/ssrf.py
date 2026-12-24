@@ -34,17 +34,44 @@ DANGEROUS_PREFIXES = (
 
 ALLOWED_GDAL_DRIVERS = ("GTiff", "COG", "Zarr")
 
+_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.IPv6Network("::ffff:0:0:0/96")
 
-def _is_forbidden_ip(ip_str: str) -> bool:
-    ip = ipaddress.ip_address(ip_str)
-    return (
+
+def _is_forbidden_ip_obj(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
         ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
-    )
+        or not ip.is_global
+    ):
+        return True
+
+    if isinstance(ip, ipaddress.IPv6Address):
+        embedded_v4: List[ipaddress.IPv4Address] = []
+        if ip.ipv4_mapped is not None:
+            embedded_v4.append(ip.ipv4_mapped)
+        if ip.sixtofour is not None:
+            embedded_v4.append(ip.sixtofour)
+        if ip.teredo is not None:
+            embedded_v4.extend(ip.teredo)
+        if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL or ip in _IPV4_TRANSLATED:
+            embedded_v4.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        # ISATAP (RFC 5214): IID bits [63:32] equal 0x00005EFE (ignoring U/L bit)
+        if ((int(ip) >> 32) & 0xFDFFFFFF) == 0x00005EFE:
+            embedded_v4.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if any(_is_forbidden_ip_obj(v4) for v4 in embedded_v4):
+            return True
+
+    return False
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    return _is_forbidden_ip_obj(ipaddress.ip_address(ip_str))
 
 
 def validate_dns_and_ip(hostname: str) -> List[str]:

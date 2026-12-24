@@ -1,6 +1,6 @@
 <!--
 Name: dsh-mcp-geo-readonly
-Version: 0.4.0
+Version: 0.4.1
 Tags: gis, geospatial, postgis, duckdb, h3, cog, stac, readonly, mcp
 Icon: https://raw.githubusercontent.com/HYNCM/geo-readonly-mcp/main/integrations/workbuddy/icon.svg
 Compatible Harness: DeepSeek Harness (dsh) >= 0.1.0

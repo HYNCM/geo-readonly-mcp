@@ -1,4 +1,4 @@
-"""Config-driven PostGIS 3.6+ read-only adapter (PgBouncer-safe SET LOCAL + RLS + GEOGRAPHY)."""
+"""Config-driven PostGIS 3.7+ read-only adapter (PgBouncer-safe SET LOCAL + RLS + GEOGRAPHY)."""
 
 from __future__ import annotations
 
@@ -80,6 +80,8 @@ class PostGISEngine:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
 
         lcfg = self._resolve_layer(layer, layer_cfg)
+        if not lcfg.geom_column:
+            raise SpatialValidationError(f"Layer '{layer}' requires geom_column for PostGIS queries.")
         if lcfg.geometry_type != "point":
             raise SpatialValidationError(
                 f"Layer '{layer}' has geometry_type='{lcfg.geometry_type}' and does not support point-radius nearby query."
@@ -149,7 +151,7 @@ class PostGISEngine:
 
         res = {
             "layer": layer,
-            "engine": "postgis_3_6",
+            "engine": "postgis_3_7",
             "crs": lcfg.crs,
             "crs_epoch": lcfg.crs_epoch,
             "vertical_datum": lcfg.vertical_datum or "UNSPECIFIED",
@@ -174,6 +176,8 @@ class PostGISEngine:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
 
         lcfg = self._resolve_layer(layer, layer_cfg)
+        if not lcfg.geom_column:
+            raise SpatialValidationError(f"Layer '{layer}' requires geom_column for PostGIS queries.")
         view_name = self._resolve_view(lcfg, prefer_subdivided=(lcfg.geometry_type == "polygon"))
 
         geom, warnings = validate_and_repair_geojson(aoi_geojson)
@@ -232,7 +236,7 @@ class PostGISEngine:
         groups = [dict(r) for r in rows]
         res = {
             "layer": layer,
-            "engine": "postgis_3_6",
+            "engine": "postgis_3_7",
             "aoi_area_km2": aoi_area_km2,
             "aoi_bbox": [minx, miny, maxx, maxy],
             "total_matched": sum(int(g.get("cnt", 0)) for g in groups),
