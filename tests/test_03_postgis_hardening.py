@@ -9,6 +9,7 @@ import pytest
 
 from geo_mcp.catalog import load_layers_catalog
 from geo_mcp.engines.postgis_engine import PostGISEngine
+from geo_mcp.engines.spatial_math import SpatialValidationError
 from geo_mcp.security.ssrf import SecurityViolationError
 
 SQL_FILE = Path(__file__).resolve().parents[1] / "sql" / "postgis_init_ro.sql"
@@ -214,3 +215,103 @@ layers:
     )
     assert summary["total_matched"] == 3
     assert any("custom_schema.v_flood_zones" in s[0] and "COUNT(DISTINCT zone_code)" in s[0] for s in executed_stmts)
+
+
+async def test_postgis_engine_parameterized_filters(tmp_path):
+    custom_yaml = tmp_path / "pg_filter_layers.yaml"
+    custom_yaml.write_text(
+        """
+layers:
+  - layer_id: water_pipes
+    title: Municipal Water Pipes
+    source_type: vector
+    backend: postgis_view
+    uri_or_table: custom_schema.v_water_pipes
+    crs: EPSG:4326
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: point
+    id_column: pipe_id
+    type_column: material
+    risk_column: risk_level
+    geom_column: geom
+    tenant_column: tenant_id
+    group_columns: [material, risk_level]
+    fields: [pipe_id, material, risk_level]
+""",
+        encoding="utf-8",
+    )
+    catalog = load_layers_catalog(custom_yaml, tmp_path)
+    executed_stmts = []
+
+    class FakeTx:
+        def __init__(self, readonly=False):
+            self.readonly = readonly
+
+        async def __aenter__(self):
+            assert self.readonly is True
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeConn:
+        def transaction(self, readonly=False):
+            return FakeTx(readonly=readonly)
+
+        async def execute(self, sql, *args):
+            executed_stmts.append((sql, args))
+
+        async def fetch(self, sql, *args):
+            executed_stmts.append((sql, args))
+            return []
+
+    class FakeAcquire:
+        async def __aenter__(self):
+            return FakeConn()
+
+        async def __aexit__(self, *args):
+            pass
+
+    fake_pool = MagicMock()
+    fake_pool.acquire.return_value = FakeAcquire()
+
+    engine = PostGISEngine("postgresql://geo_mcp_ro:x@localhost:6432/geodb", pool=fake_pool, catalog=catalog)
+    await engine.query_nearby(
+        layer="water_pipes",
+        lon=116.65,
+        lat=39.92,
+        radius_m=1000.0,
+        tenant_id="tenant_water",
+        filters={"material": "steel", "risk_level": ["high", "critical"]},
+    )
+    nearby_fetch = [s for s in executed_stmts if "ST_DWithin" in s[0]][-1]
+    assert "AND material = $5 AND risk_level IN ($6, $7)" in nearby_fetch[0]
+    assert nearby_fetch[1] == (116.65, 39.92, 1000.0, 20, "steel", "high", "critical")
+
+    aoi = {
+        "type": "Polygon",
+        "coordinates": [[[116.64, 39.91], [116.66, 39.91], [116.66, 39.93], [116.64, 39.93], [116.64, 39.91]]],
+    }
+    await engine.spatial_summary(
+        layer="water_pipes",
+        aoi_geojson=aoi,
+        tenant_id="tenant_water",
+        filters={"material": "steel"},
+    )
+    summary_fetch = [s for s in executed_stmts if "ST_Intersects" in s[0]][-1]
+    assert "AND material = $2" in summary_fetch[0]
+    assert summary_fetch[1][1:] == ("steel",)
+
+    for bad_filter in (
+        {"unknown_col": "x"},
+        {"tenant_id": "other_tenant"},
+        {"material; DROP TABLE x": "y"},
+    ):
+        with pytest.raises(SpatialValidationError):
+            await engine.query_nearby(
+                layer="water_pipes",
+                lon=116.65,
+                lat=39.92,
+                radius_m=1000.0,
+                tenant_id="tenant_water",
+                filters=bad_filter,
+            )

@@ -36,6 +36,14 @@ async def test_all_7_tools_registered_with_readonly_annotations(settings):
                 assert t.annotations is not None
                 assert t.annotations.read_only_hint is True
                 assert t.annotations.destructive_hint is False
+            by_name = {t.name: t for t in tools}
+            assert "filters" in (by_name["vector_query_nearby"].input_schema.get("properties") or {})
+            assert "filters" in (by_name["vector_spatial_summary"].input_schema.get("properties") or {})
+
+            cat = (await client.call_tool("catalog_discover_layers", {"source_type": "vector"})).data
+            infra = next(l for l in cat["layers"] if l["layer_id"] == "infrastructure_assets")
+            assert "asset_id" in infra["field_types"]
+            assert "risk_level" in infra["sample_groups"]
     finally:
         ctx.duckdb.close()
 

@@ -62,7 +62,8 @@ geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client workbuddy --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client dsh --dry-run
-# 一键体检（校验环境、DuckDB 扩展与 GDAL 安全加固）：
+# 一键体检（校验环境、DuckDB 扩展与 GDAL 安全加固；首次 uvx 可加 --fix 预装 DuckDB spatial 扩展）：
+geo-readonly-mcp doctor --fix --config /path/to/spatial_data/layers.yaml
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 ```
 

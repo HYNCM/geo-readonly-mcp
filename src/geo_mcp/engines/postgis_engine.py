@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import asyncpg
 
-from geo_mcp.catalog import LayerConfig, LayersCatalog, _validate_view, load_layers_catalog
+from geo_mcp.catalog import LayerConfig, LayersCatalog, _validate_view, load_layers_catalog, validate_layer_filters
 from geo_mcp.engines.spatial_math import (
     SpatialValidationError,
     geodesic_area_km2,
@@ -49,6 +49,31 @@ class PostGISEngine:
         assert validated is not None
         return validated
 
+    @staticmethod
+    def _pg_filter_sql(
+        lcfg: LayerConfig,
+        filters: Optional[Dict[str, Any]],
+        start_idx: int,
+    ) -> Tuple[str, List[Any]]:
+        """Build parameterized PostgreSQL AND predicates ($N placeholders) from validated filters."""
+        validated = validate_layer_filters(lcfg, filters)
+        if not validated:
+            return "", []
+        clauses: List[str] = []
+        params: List[Any] = []
+        idx = start_idx
+        for col, vals in validated:
+            if len(vals) == 1:
+                clauses.append(f" AND {col} = ${idx}")
+                params.append(vals[0])
+                idx += 1
+            else:
+                placeholders = ", ".join(f"${idx + i}" for i in range(len(vals)))
+                clauses.append(f" AND {col} IN ({placeholders})")
+                params.extend(vals)
+                idx += len(vals)
+        return "".join(clauses), params
+
     async def get_pool(self) -> Any:
         if self._pool is None:
             # statement_cache_size=0 avoids prepared statement collisions under PgBouncer <1.24
@@ -75,6 +100,7 @@ class PostGISEngine:
         include_geometry: bool = False,
         tenant_id: Optional[str] = None,
         layer_cfg: Optional[LayerConfig] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not tenant_id:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
@@ -87,6 +113,7 @@ class PostGISEngine:
                 f"Layer '{layer}' has geometry_type='{lcfg.geometry_type}' and does not support point-radius nearby query."
             )
         view_name = self._resolve_view(lcfg, prefer_subdivided=False)
+        filter_clause, filter_params = self._pg_filter_sql(lcfg, filters, start_idx=5)
 
         geog_expr = lcfg.geog_column if lcfg.geog_column else f"({lcfg.geom_column}::geography)"
         name_sel = lcfg.name_column if lcfg.name_column else "NULL::text AS name"
@@ -114,7 +141,7 @@ class PostGISEngine:
                 ROUND(ST_Y({lcfg.geom_column})::numeric, 5) AS lat,
                 {geom_col}
             FROM {view_name}
-            WHERE ST_DWithin({geog_expr}, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)
+            WHERE ST_DWithin({geog_expr}, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3){filter_clause}
             ORDER BY {geog_expr} <-> ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography
             LIMIT $4;
         """
@@ -124,7 +151,7 @@ class PostGISEngine:
             async with conn.transaction(readonly=True):
                 await conn.execute("SET LOCAL statement_timeout = '5s';")
                 await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
-                rows = await conn.fetch(sql, lon, lat, radius_m, limit)
+                rows = await conn.fetch(sql, lon, lat, radius_m, limit, *filter_params)
 
         features = []
         for r in rows:
@@ -171,6 +198,7 @@ class PostGISEngine:
         group_by_fields: Optional[List[str]] = None,
         tenant_id: Optional[str] = None,
         layer_cfg: Optional[LayerConfig] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         if not tenant_id:
             raise SecurityViolationError("Missing tenant_id: PostGIS queries fail closed without an explicit tenant context")
@@ -179,6 +207,7 @@ class PostGISEngine:
         if not lcfg.geom_column:
             raise SpatialValidationError(f"Layer '{layer}' requires geom_column for PostGIS queries.")
         view_name = self._resolve_view(lcfg, prefer_subdivided=(lcfg.geometry_type == "polygon"))
+        filter_clause, filter_params = self._pg_filter_sql(lcfg, filters, start_idx=2)
 
         geom, warnings = validate_and_repair_geojson(aoi_geojson)
         aoi_wkt = geom.wkt
@@ -203,7 +232,7 @@ class PostGISEngine:
             sql = f"""
                 SELECT {grp_col} AS grp, COUNT(DISTINCT {lcfg.id_column}) AS cnt
                 FROM {view_name}
-                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326))
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326)){filter_clause}
                 GROUP BY 1
                 ORDER BY cnt DESC;
             """
@@ -221,7 +250,7 @@ class PostGISEngine:
                     COUNT(*) AS cnt,
                     {val_agg}
                 FROM {view_name}
-                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326))
+                WHERE ST_Intersects({lcfg.geom_column}, ST_GeomFromText($1, 4326)){filter_clause}
                 GROUP BY 1
                 ORDER BY cnt DESC;
             """
@@ -231,7 +260,7 @@ class PostGISEngine:
             async with conn.transaction(readonly=True):
                 await conn.execute("SET LOCAL statement_timeout = '5s';")
                 await conn.execute("SELECT set_config('app.current_tenant', $1, true);", tenant_id)
-                rows = await conn.fetch(sql, aoi_wkt)
+                rows = await conn.fetch(sql, aoi_wkt, *filter_params)
 
         groups = [dict(r) for r in rows]
         res = {

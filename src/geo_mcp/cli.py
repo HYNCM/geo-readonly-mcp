@@ -53,6 +53,34 @@ _CordisLoader.add_constructor("tag:yaml.org,2002:js", _construct_cordis_js)
 _CordisDumper.add_representer(_CordisJsExpr, _represent_cordis_js)
 
 
+def install_duckdb_extensions(ext_dir: Path, include_h3: bool = False) -> Dict[str, str]:
+    """Pre-install DuckDB spatial (and optional h3) extensions into ext_dir before locked runtime."""
+    target_dir = ext_dir.expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    status: Dict[str, str] = {"extension_dir": str(target_dir)}
+    con = duckdb.connect(":memory:", config={"extension_directory": str(target_dir)})
+    try:
+        try:
+            con.execute("LOAD spatial;")
+            status["spatial"] = "already_installed"
+        except duckdb.Error:
+            con.execute("INSTALL spatial;")
+            con.execute("LOAD spatial;")
+            status["spatial"] = "installed"
+
+        if include_h3:
+            try:
+                con.execute("LOAD h3;")
+                status["h3"] = "already_installed"
+            except duckdb.Error:
+                con.execute("INSTALL h3 FROM community;")
+                con.execute("LOAD h3;")
+                status["h3"] = "installed"
+    finally:
+        con.close()
+    return status
+
+
 def _sanitize_layer_id(stem: str, used: set[str]) -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9_:-]+", "_", stem).strip("_") or "layer"
     candidate = cleaned
@@ -371,6 +399,7 @@ def _build_client_entry(
     url: str,
     resolve_command: bool = True,
 ) -> Dict[str, Any]:
+    cmd = (shutil.which("uvx") or "uvx") if resolve_command else "uvx"
     if client == "dsh":
         if transport == "streamable-http":
             return {
@@ -392,7 +421,7 @@ def _build_client_entry(
             "config": {
                 "serverName": "geo_readonly",
                 "transport": "stdio",
-                "command": "uvx",
+                "command": cmd,
                 "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
                 "env": {
                     "PROJ_NETWORK": "OFF",
@@ -412,7 +441,7 @@ def _build_client_entry(
             }
         return {
             "type": "stdio",
-            "command": "uvx",
+            "command": cmd,
             "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
             "env": {
                 "PROJ_NETWORK": "OFF",
@@ -427,7 +456,6 @@ def _build_client_entry(
             "url": url,
             "headers": {"Authorization": "Bearer ${GEO_MCP_TOKEN}"},
         }
-    cmd = (shutil.which("uvx") or "uvx") if resolve_command else "uvx"
     return {
         "command": cmd,
         "args": ["geo-readonly-mcp", "--config", config_ref, "--transport", "stdio"],
@@ -537,7 +565,17 @@ def run_init(argv: List[str]) -> int:
     parser.add_argument(
         "--no-resolve-command",
         action="store_true",
-        help="Keep bare 'uvx' instead of resolving its absolute path for Cursor/Claude Desktop",
+        help="Keep bare 'uvx' instead of resolving its absolute path for Cursor/Claude Desktop/WorkBuddy/DSH",
+    )
+    parser.add_argument(
+        "--install-extensions",
+        action="store_true",
+        help="Pre-install DuckDB 'spatial' extension into GEO_MCP_DUCKDB_EXTENSION_DIR before scanning",
+    )
+    parser.add_argument(
+        "--with-h3",
+        action="store_true",
+        help="Also install DuckDB community 'h3' extension when --install-extensions is set",
     )
     args = parser.parse_args(argv)
 
@@ -550,6 +588,15 @@ def run_init(argv: List[str]) -> int:
         return 1
 
     write_stdout = args.output == "-"
+    if args.install_extensions:
+        ext_settings = GeoMCPSettings()
+        try:
+            ext_res = install_duckdb_extensions(ext_settings.duckdb_extension_dir, include_h3=args.with_h3)
+            msg_stream = sys.stderr if (write_stdout or args.dry_run) else sys.stdout
+            print(f"DuckDB extensions ready in {ext_res['extension_dir']}: spatial={ext_res['spatial']}", file=msg_stream)
+        except Exception as exc:
+            print(f"Error: Failed to pre-install DuckDB extensions: {exc}", file=sys.stderr)
+            return 1
     if args.data_dir is not None:
         data_dir = args.data_dir.expanduser().resolve()
         if not data_dir.is_dir():
@@ -589,7 +636,13 @@ def run_init(argv: List[str]) -> int:
         info_stream = sys.stderr if args.dry_run else sys.stdout
 
     if args.client == "dsh":
-        dsh_entry = _build_client_entry("dsh", args.transport, config_ref, args.url)
+        dsh_entry = _build_client_entry(
+            "dsh",
+            args.transport,
+            config_ref,
+            args.url,
+            resolve_command=not args.no_resolve_command,
+        )
         target_path = (
             args.client_config.expanduser().resolve()
             if args.client_config
@@ -657,6 +710,16 @@ def run_doctor(argv: List[str]) -> int:
     )
     parser.add_argument("--config", type=Path, default=None, help="Path to layers.yaml")
     parser.add_argument("--json", action="store_true", help="Output structured JSON report")
+    parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="Pre-install missing DuckDB 'spatial' extension into GEO_MCP_DUCKDB_EXTENSION_DIR before checking sandbox",
+    )
+    parser.add_argument(
+        "--with-h3",
+        action="store_true",
+        help="Also install DuckDB community 'h3' extension when --fix is set",
+    )
     args = parser.parse_args(argv)
 
     cfg = GeoMCPSettings()
@@ -664,6 +727,30 @@ def run_doctor(argv: List[str]) -> int:
         cfg.layers_config = args.config
 
     checks: List[Dict[str, str]] = []
+
+    if args.fix:
+        try:
+            fix_res = install_duckdb_extensions(cfg.duckdb_extension_dir, include_h3=args.with_h3)
+            detail_parts = [f"spatial={fix_res['spatial']}"]
+            if "h3" in fix_res:
+                detail_parts.append(f"h3={fix_res['h3']}")
+            checks.append(
+                {
+                    "name": "duckdb_extension_fix",
+                    "status": "PASS",
+                    "detail": f"DuckDB extensions ready in {fix_res['extension_dir']} ({', '.join(detail_parts)}).",
+                    "remediation": "",
+                }
+            )
+        except Exception as exc:
+            checks.append(
+                {
+                    "name": "duckdb_extension_fix",
+                    "status": "FAIL",
+                    "detail": f"Failed to install DuckDB extensions: {exc}",
+                    "remediation": "Check network access or set GEO_MCP_DUCKDB_EXTENSION_DIR to a pre-populated directory.",
+                }
+            )
 
     # 1. Dependencies
     core_pkgs = ["fastmcp", "mcp", "duckdb", "rasterio", "h3", "shapely", "pyproj"]
@@ -780,7 +867,7 @@ def run_doctor(argv: List[str]) -> int:
                 "name": "duckdb_sandbox",
                 "status": "FAIL",
                 "detail": f"DuckDB sandbox initialization failed: {exc}",
-                "remediation": "Pre-install spatial extension or verify duckdb_path / layers.yaml.",
+                "remediation": "Run 'geo-readonly-mcp doctor --fix' to pre-install spatial extension, or verify duckdb_path / layers.yaml.",
             }
         )
     finally:

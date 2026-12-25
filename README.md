@@ -64,7 +64,8 @@ geo-readonly-mcp init --data-dir /path/to/spatial_data --client cursor --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client claude-desktop
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client workbuddy --dry-run
 geo-readonly-mcp init --data-dir /path/to/spatial_data --client dsh --dry-run
-# Verify environment, extensions, and GDAL hardening:
+# Verify environment, extensions, and GDAL hardening (add --fix on first uvx run to pre-install DuckDB spatial):
+geo-readonly-mcp doctor --fix --config /path/to/spatial_data/layers.yaml
 geo-readonly-mcp doctor --config /path/to/spatial_data/layers.yaml
 ```
 

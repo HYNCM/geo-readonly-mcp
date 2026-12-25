@@ -35,6 +35,8 @@ class LayerCatalogItem(BaseModel):
     recommended_h3_res: Optional[int] = None
     bbox_wgs84: List[float]
     fields: List[str]
+    field_types: Dict[str, str] = Field(default_factory=dict)
+    sample_groups: Dict[str, List[Any]] = Field(default_factory=dict)
     uri_or_table: str
 
 

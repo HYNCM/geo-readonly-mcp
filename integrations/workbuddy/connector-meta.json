@@ -1,6 +1,6 @@
 {
   "name": "geo-readonly-mcp",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "displayName": "只读空间分析 MCP",
   "displayNameEn": "Geo Read-Only MCP",
   "description": "面向 PostGIS 3.6、DuckDB 2.0、GeoParquet、H3 六边形网格与 COG/STAC 遥感栅格的生产级轻量只读空间分析连接器，内置多租户 RLS 隔离、WGS84 测地线量算与五级载荷压缩。",

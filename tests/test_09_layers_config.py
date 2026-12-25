@@ -558,3 +558,274 @@ def test_cli_init_resolves_uvx_and_data_dir_prefers_existing_layers_yaml(setting
     assert capsys.readouterr().out == ""
     assert captured_cfg["cfg"].layers_config == existing_yaml
     mock_mcp.run.assert_called_once_with(transport="stdio", show_banner=False)
+
+
+def test_layers_yaml_rejects_malformed_or_unsafe_crs(settings, tmp_path):
+    for bad_crs in ("EPSG:4326'; DROP TABLE x--", "INVALID:999999", ""):
+        bad_yaml = tmp_path / "bad_crs.yaml"
+        bad_yaml.write_text(
+            f"""
+layers:
+  - layer_id: bad_crs_layer
+    title: Bad CRS
+    source_type: vector
+    backend: geoparquet
+    uri_or_table: "${{DATA_DIR}}/insar_ps_points.parquet"
+    crs: "{bad_crs}"
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="CRS"):
+            load_layers_catalog(bad_yaml, settings.readonly_data_dir)
+
+
+async def test_projected_epsg32650_geoparquet_and_xy_parquet_byod(settings, tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJ_NETWORK", "OFF")
+    user_dir = tmp_path / "utm_pq"
+    user_dir.mkdir()
+    utm_geom_pq = user_dir / "utm_geom.parquet"
+    utm_xy_pq = user_dir / "utm_xy.parquet"
+    src_pq = settings.readonly_data_dir / "insar_ps_points.parquet"
+
+    con = duckdb.connect(config={"extension_directory": str(settings.duckdb_extension_dir)})
+    try:
+        con.execute("LOAD spatial;")
+        con.execute(
+            f"COPY ("
+            f"  SELECT point_id AS id, velocity_mm_yr AS value, "
+            f"         ST_Transform(geom, 'EPSG:4326', 'EPSG:32650', always_xy := true) AS geom "
+            f"  FROM read_parquet('{src_pq}') LIMIT 500"
+            f") TO '{utm_geom_pq}' (FORMAT parquet)"
+        )
+        con.execute(
+            f"COPY ("
+            f"  SELECT point_id AS id, velocity_mm_yr AS value, "
+            f"         ST_X(ST_Transform(geom, 'EPSG:4326', 'EPSG:32650', always_xy := true)) AS x, "
+            f"         ST_Y(ST_Transform(geom, 'EPSG:4326', 'EPSG:32650', always_xy := true)) AS y "
+            f"  FROM read_parquet('{src_pq}') LIMIT 500"
+            f") TO '{utm_xy_pq}' (FORMAT parquet)"
+        )
+    finally:
+        con.close()
+
+    utm_yaml = tmp_path / "utm_layers.yaml"
+    utm_yaml.write_text(
+        f"""
+layers:
+  - layer_id: utm_geom
+    title: UTM 50N GeoParquet
+    source_type: vector
+    backend: geoparquet
+    uri_or_table: "{utm_geom_pq}"
+    crs: EPSG:32650
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: point
+    id_column: id
+    value_column: value
+    geom_column: geom
+    lon_column: null
+    lat_column: null
+    tenant_column: null
+    fields: [id, value]
+  - layer_id: utm_xy
+    title: UTM 50N Scalar XY Parquet
+    source_type: vector
+    backend: geoparquet
+    uri_or_table: "{utm_xy_pq}"
+    crs: EPSG:32650
+    bbox_wgs84: [116.35, 39.80, 116.75, 40.05]
+    geometry_type: point
+    id_column: id
+    value_column: value
+    geom_column: null
+    lon_column: x
+    lat_column: y
+    tenant_column: null
+    fields: [id, value]
+""",
+        encoding="utf-8",
+    )
+
+    utm_settings = GeoMCPSettings(
+        readonly_data_dir=tmp_path / "empty",
+        duckdb_path=tmp_path / "none.duckdb",
+        duckdb_extension_dir=settings.duckdb_extension_dir,
+        layers_config=utm_yaml,
+        spill_dir=tmp_path / "spill",
+        handle_store_dir=tmp_path / "handles",
+    )
+    mcp, ctx = create_server(utm_settings)
+    try:
+        async with Client(mcp) as client:
+            aoi = {
+                "type": "Polygon",
+                "coordinates": [[[116.35, 39.80], [116.75, 39.80], [116.75, 40.05], [116.35, 40.05], [116.35, 39.80]]],
+            }
+            for lid in ("utm_geom", "utm_xy"):
+                summary = (
+                    await client.call_tool(
+                        "vector_spatial_summary",
+                        {"layer": lid, "aoi_geojson": aoi},
+                    )
+                ).data
+                assert summary["total_matched"] >= 1
+                fetched = (
+                    await client.call_tool(
+                        "resource_fetch_handle",
+                        {"handle_id": summary["result_handle"], "format": "json_records", "offset": 0, "limit": 5},
+                    )
+                ).data
+                sample_pt = fetched["data"][0]
+                assert 116.3 <= sample_pt["lon"] <= 116.8
+                assert 39.7 <= sample_pt["lat"] <= 40.1
+
+                nearby = (
+                    await client.call_tool(
+                        "vector_query_nearby",
+                        {
+                            "layer": lid,
+                            "lon": sample_pt["lon"],
+                            "lat": sample_pt["lat"],
+                            "radius_m": 5000,
+                        },
+                    )
+                ).data
+                assert nearby["count"] >= 1
+                assert 116.3 <= nearby["features"][0]["lon"] <= 116.8
+                assert 39.7 <= nearby["features"][0]["lat"] <= 40.1
+
+                h3_agg = (
+                    await client.call_tool(
+                        "h3_aggregate_region",
+                        {
+                            "dataset": lid,
+                            "aoi_geojson": aoi,
+                            "h3_res": 8,
+                            "min_k": 1,
+                        },
+                    )
+                ).data
+                assert h3_agg["returned_cells"] >= 1
+    finally:
+        ctx.duckdb.close()
+
+
+async def test_catalog_metadata_and_duckdb_filters(settings):
+    from geo_mcp.engines.duckdb_engine import DuckDBEngine
+    from geo_mcp.engines.handle_store import HandleStore
+
+    engine = DuckDBEngine(settings, HandleStore(settings.handle_store_dir))
+    try:
+        cat_no_tenant = engine.discover_layers(source_type="vector", tenant_id=None)
+        infra_no_t = next(l for l in cat_no_tenant["layers"] if l["layer_id"] == "infrastructure_assets")
+        assert infra_no_t["sample_groups"] == {}
+        assert cat_no_tenant["cacheScope"] == "public"
+
+        cat_with_tenant = engine.discover_layers(source_type="vector", tenant_id="tenant_bj_metro")
+        infra = next(l for l in cat_with_tenant["layers"] if l["layer_id"] == "infrastructure_assets")
+        assert "asset_id" in infra["field_types"]
+        assert "risk_level" in infra["sample_groups"]
+        assert cat_with_tenant["cacheScope"] == "tenant"
+    finally:
+        engine.close()
+
+    mcp, ctx = create_server(settings)
+    try:
+        async with Client(mcp) as client:
+            filtered_nearby = (
+                await client.call_tool(
+                    "vector_query_nearby",
+                    {
+                        "layer": "infrastructure_assets",
+                        "lon": 116.65,
+                        "lat": 39.92,
+                        "radius_m": 25000,
+                        "filters": {"risk_level": "critical"},
+                    },
+                )
+            ).data
+            assert filtered_nearby["count"] >= 1
+            assert all(f["risk_level"] == "critical" for f in filtered_nearby["features"])
+
+            aoi = {
+                "type": "Polygon",
+                "coordinates": [[[116.60, 39.88], [116.70, 39.88], [116.70, 39.96], [116.60, 39.96], [116.60, 39.88]]],
+            }
+            filtered_summary = (
+                await client.call_tool(
+                    "vector_spatial_summary",
+                    {
+                        "layer": "infrastructure_assets",
+                        "aoi_geojson": aoi,
+                        "group_by_fields": ["risk_level"],
+                        "filters": {"risk_level": ["high", "critical"]},
+                    },
+                )
+            ).data
+            assert filtered_summary["total_matched"] >= 1
+            assert all(g["group"] in {"high", "critical"} for g in filtered_summary["groups"])
+
+            for bad in ({"nonexistent_col": "x"}, {"tenant_id": "tenant_bj_water"}):
+                with pytest.raises(ToolError):
+                    await client.call_tool(
+                        "vector_query_nearby",
+                        {
+                            "layer": "infrastructure_assets",
+                            "lon": 116.65,
+                            "lat": 39.92,
+                            "radius_m": 1500,
+                            "filters": bad,
+                        },
+                    )
+    finally:
+        ctx.duckdb.close()
+
+
+def test_doctor_fix_and_install_extensions_offline_safe(settings, tmp_path, capsys):
+    from geo_mcp.cli import install_duckdb_extensions
+
+    # (a) Existing populated extension_dir reports already_installed and rc == 0
+    capsys.readouterr()
+    rc_ok = run_doctor(["--fix", "--json"])
+    assert rc_ok == 0
+    report_ok = json.loads(capsys.readouterr().out)
+    assert report_ok["ok"] is True
+    fix_chk = next(c for c in report_ok["checks"] if c["name"] == "duckdb_extension_fix")
+    assert fix_chk["status"] == "PASS"
+    assert "spatial=already_installed" in fix_chk["detail"]
+
+    # (b) Mocked connection simulates missing extension -> INSTALL -> LOAD
+    executed_sql = []
+    load_attempts = {"spatial": 0, "h3": 0}
+
+    class FakeCon:
+        def execute(self, sql):
+            executed_sql.append(sql)
+            if sql == "LOAD spatial;":
+                load_attempts["spatial"] += 1
+                if load_attempts["spatial"] == 1:
+                    raise duckdb.Error("missing spatial")
+            if sql == "LOAD h3;":
+                load_attempts["h3"] += 1
+                if load_attempts["h3"] == 1:
+                    raise duckdb.Error("missing h3")
+
+        def close(self):
+            pass
+
+    with patch("geo_mcp.cli.duckdb.connect", return_value=FakeCon()):
+        res = install_duckdb_extensions(tmp_path / "ext", include_h3=True)
+    assert res["spatial"] == "installed"
+    assert res["h3"] == "installed"
+    assert "INSTALL spatial;" in executed_sql
+    assert "INSTALL h3 FROM community;" in executed_sql
+
+    # (c) Offline install failure in doctor --fix returns rc == 1 with FAIL check
+    with patch("geo_mcp.cli.install_duckdb_extensions", side_effect=RuntimeError("offline")):
+        capsys.readouterr()
+        rc_fail = run_doctor(["--fix", "--json"])
+    assert rc_fail == 1
+    report_fail = json.loads(capsys.readouterr().out)
+    assert report_fail["ok"] is False
+    assert any(c["name"] == "duckdb_extension_fix" and c["status"] == "FAIL" for c in report_fail["checks"])

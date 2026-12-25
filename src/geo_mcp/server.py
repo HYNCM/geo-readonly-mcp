@@ -113,10 +113,18 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         bbox_wgs84: Optional[BBoxWGS84] = None,
         source_type: Optional[Literal["vector", "lakehouse", "raster", "stac"]] = None,
     ) -> Dict[str, Any]:
-        """Discover available read-only vector, GeoParquet, COG raster, and STAC layers with CRS/datum metadata."""
+        """Discover available read-only vector, GeoParquet, COG raster, and STAC layers with CRS/datum/field metadata."""
+        tenant_id = _CURRENT_TENANT.get() or (
+            None if (http_mode and cfg.oauth_required) else cfg.default_stdio_tenant
+        )
         with trace_mcp_tool("catalog_discover_layers", engine="catalog", protocol_version=cfg.protocol_version) as span:
             try:
-                res = ctx.duckdb.discover_layers(keyword=keyword, bbox=bbox_wgs84, source_type=source_type)
+                res = ctx.duckdb.discover_layers(
+                    keyword=keyword,
+                    bbox=bbox_wgs84,
+                    source_type=source_type,
+                    tenant_id=tenant_id,
+                )
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.payload_bytes", size_b)
                 span.set_attribute("geo.rows_returned", res["total_matched"])
@@ -134,8 +142,9 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         radius_m: float = 1500.0,
         limit: int = 20,
         include_geometry: bool = False,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Query nearby vector features in EPSG:4326 (lon, lat) using exact spheroidal distance (meters)."""
+        """Query nearby vector features in EPSG:4326 (lon, lat) using exact spheroidal distance (meters) and optional attribute filters."""
         if not (-180.0 <= lon <= 180.0) or not (-90.0 <= lat <= 90.0):
             raise ToolError(f"Coordinates out of range: lon={lon} (-180..180), lat={lat} (-90..90).")
         if radius_m <= 0 or radius_m > 50_000:
@@ -166,6 +175,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         include_geometry=include_geometry,
                         tenant_id=tenant_id,
                         layer_cfg=lcfg,
+                        filters=filters,
                     )
                 else:
                     res = ctx.duckdb.query_nearby(
@@ -176,6 +186,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         limit=limit,
                         include_geometry=include_geometry,
                         tenant_id=tenant_id,
+                        filters=filters,
                     )
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.payload_bytes", size_b)
@@ -191,8 +202,9 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         layer: str,
         aoi_geojson: Dict[str, Any],
         group_by_fields: Optional[List[str]] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Compute grouped spatial statistics inside an EPSG:4326 GeoJSON Polygon/MultiPolygon and return a geo:// handle."""
+        """Compute grouped spatial statistics inside an EPSG:4326 GeoJSON Polygon/MultiPolygon with optional attribute filters and return a geo:// handle."""
         tenant_id = _resolve_tenant(cfg, http_mode)
         try:
             lcfg = ctx.duckdb.catalog.get_layer(layer)
@@ -213,6 +225,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         group_by_fields=group_by_fields,
                         tenant_id=tenant_id,
                         layer_cfg=lcfg,
+                        filters=filters,
                     )
                 else:
                     res = ctx.duckdb.spatial_summary(
@@ -220,6 +233,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                         aoi_geojson=aoi_geojson,
                         group_by_fields=group_by_fields,
                         tenant_id=tenant_id,
+                        filters=filters,
                     )
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.payload_bytes", size_b)

@@ -102,25 +102,42 @@ def test_cli_init_workbuddy_stdio_and_http(settings, tmp_path, capsys):
     assert rc_dry == 0
     assert json.loads(wb_cfg.read_text(encoding="utf-8")) == original_payload
 
-    # Merge stdio config with .bak backup
-    rc_stdio = run_init(
-        [
-            "--data-dir",
-            str(user_data),
-            "--client",
-            "workbuddy",
-            "--client-config",
-            str(wb_cfg),
-        ]
-    )
+    # Merge stdio config with .bak backup (resolves uvx path when available)
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_stdio = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "workbuddy",
+                "--client-config",
+                str(wb_cfg),
+            ]
+        )
     assert rc_stdio == 0
     merged = json.loads(wb_cfg.read_text(encoding="utf-8"))
     assert merged["mcpServers"]["existing-tool"] == {"type": "stdio", "command": "node"}
     wb_entry = merged["mcpServers"]["geo-readonly-mcp"]
     assert wb_entry["type"] == "stdio"
-    assert wb_entry["command"] == "uvx"
+    assert wb_entry["command"] == "/opt/homebrew/bin/uvx"
     assert wb_entry["env"]["PROJ_NETWORK"] == "OFF"
     assert wb_cfg.with_name("workbuddy_mcp.json.bak").exists()
+
+    # --no-resolve-command keeps bare 'uvx'
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_bare = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "workbuddy",
+                "--client-config",
+                str(wb_cfg),
+                "--no-resolve-command",
+            ]
+        )
+    assert rc_bare == 0
+    assert json.loads(wb_cfg.read_text(encoding="utf-8"))["mcpServers"]["geo-readonly-mcp"]["command"] == "uvx"
 
     # Streamable HTTP without --data-dir
     rc_http = run_init(
@@ -192,17 +209,18 @@ def test_cli_init_dsh_cordis_patch_preserves_js_tags(settings, tmp_path, capsys)
     assert rc_dry == 0
     assert patch_path.read_text(encoding="utf-8") == initial_patch
 
-    # Actual merge writes .bak, adds mcp-geo-readonly, and preserves !!js tag on mcp-other
-    rc_merge = run_init(
-        [
-            "--data-dir",
-            str(user_data),
-            "--client",
-            "dsh",
-            "--client-config",
-            str(patch_path),
-        ]
-    )
+    # Actual merge writes .bak, adds mcp-geo-readonly (with resolved uvx), and preserves !!js tag on mcp-other
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_merge = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "dsh",
+                "--client-config",
+                str(patch_path),
+            ]
+        )
     assert rc_merge == 0
     assert patch_path.with_name("cordis.patch.yml.bak").exists()
 
@@ -215,21 +233,25 @@ def test_cli_init_dsh_cordis_patch_preserves_js_tags(settings, tmp_path, capsys)
     assert inserts[1]["id"] == "mcp-geo-readonly"
     assert inserts[1]["name"] == "@deepseek-ai/dsh-mcp-client"
     assert inserts[1]["config"]["serverName"] == "geo_readonly"
+    assert inserts[1]["config"]["command"] == "/opt/homebrew/bin/uvx"
 
-    # Re-running is idempotent (replaces existing id rather than duplicating)
-    rc_idempotent = run_init(
-        [
-            "--data-dir",
-            str(user_data),
-            "--client",
-            "dsh",
-            "--client-config",
-            str(patch_path),
-        ]
-    )
+    # Re-running with --no-resolve-command is idempotent and keeps bare 'uvx'
+    with patch("geo_mcp.cli.shutil.which", return_value="/opt/homebrew/bin/uvx"):
+        rc_idempotent = run_init(
+            [
+                "--data-dir",
+                str(user_data),
+                "--client",
+                "dsh",
+                "--client-config",
+                str(patch_path),
+                "--no-resolve-command",
+            ]
+        )
     assert rc_idempotent == 0
     parsed_again = yaml.load(patch_path.read_text(encoding="utf-8"), Loader=_CordisLoader)
     assert len(parsed_again[0]["insert"]) == 2
+    assert parsed_again[0]["insert"][1]["config"]["command"] == "uvx"
 
     # Streamable HTTP without --data-dir
     rc_http = run_init(

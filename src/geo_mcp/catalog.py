@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
+from pyproj import CRS
 
 from geo_mcp.engines.spatial_math import SpatialValidationError
 
 _SAFE_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 _SAFE_VIEW_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$")
+_SAFE_CRS_RE = re.compile(r"^[A-Za-z0-9_:./+\- ()]{1,128}$")
 
 _DEFAULT_YAML = Path(__file__).resolve().parent / "default_layers.yaml"
 
@@ -108,6 +110,18 @@ class LayerConfig(BaseModel):
             _validate_ident(col, f"h3_columns[{res}]")
         return mapping
 
+    @field_validator("crs")
+    @classmethod
+    def check_crs(cls, v: str) -> str:
+        cleaned = v.strip() if isinstance(v, str) else ""
+        if not cleaned or not _SAFE_CRS_RE.match(cleaned):
+            raise ValueError(f"Unsafe or malformed CRS '{v}'")
+        try:
+            CRS.from_user_input(cleaned)
+        except Exception as exc:
+            raise ValueError(f"Invalid or unsupported CRS '{v}': {exc}") from exc
+        return cleaned
+
     @field_validator("postgis_view", "postgis_subdivided_view")
     @classmethod
     def check_pg_views(cls, v: Optional[str], info) -> Optional[str]:
@@ -116,6 +130,56 @@ class LayerConfig(BaseModel):
     def is_tenant_scoped(self) -> bool:
         """Return True when this layer enforces per-tenant row filtering."""
         return self.tenant_column is not None
+
+
+def validate_layer_filters(lcfg: LayerConfig, filters: Optional[Dict[str, Any]]) -> List[Tuple[str, List[Any]]]:
+    """Validate structured attribute filters against configured layer fields (fail-closed)."""
+    if filters is None or filters == {}:
+        return []
+    if not isinstance(filters, dict):
+        raise SpatialValidationError("filters must be a JSON object mapping field names to values.")
+    if len(filters) > 10:
+        raise SpatialValidationError("At most 10 filter keys are allowed per query.")
+
+    excluded = {c for c in (lcfg.tenant_column, lcfg.geom_column, lcfg.geog_column) if c}
+    candidate_cols = [
+        *lcfg.fields,
+        *lcfg.group_columns,
+        lcfg.id_column,
+        lcfg.name_column,
+        lcfg.type_column,
+        lcfg.risk_column,
+        lcfg.value_column,
+        lcfg.elevation_column,
+        lcfg.vertical_datum_column,
+    ]
+    allowed_cols = {
+        c for c in candidate_cols
+        if isinstance(c, str) and _SAFE_IDENT_RE.match(c) and c not in excluded
+    }
+
+    validated: List[Tuple[str, List[Any]]] = []
+    for col, raw_val in filters.items():
+        if not isinstance(col, str) or col not in allowed_cols:
+            raise SpatialValidationError(
+                f"Filter column '{col}' is not allowed for layer '{lcfg.layer_id}'. "
+                f"Allowed fields: {sorted(allowed_cols)}"
+            )
+        if isinstance(raw_val, list):
+            if not (1 <= len(raw_val) <= 50) or not all(
+                isinstance(v, (str, int, float, bool)) for v in raw_val
+            ):
+                raise SpatialValidationError(
+                    f"Filter list for '{col}' must contain 1..50 scalar values (str, int, float, bool)."
+                )
+            validated.append((col, list(raw_val)))
+        elif isinstance(raw_val, (str, int, float, bool)):
+            validated.append((col, [raw_val]))
+        else:
+            raise SpatialValidationError(
+                f"Filter value for '{col}' must be a scalar (str, int, float, bool) or non-empty list of scalars."
+            )
+    return validated
 
 
 class LayersCatalog:
