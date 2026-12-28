@@ -141,9 +141,9 @@ layers:
 | `catalog_discover_layers` | `LayersCatalog` | 列出配置的矢量、湖仓、栅格与 STAC 图层（含 CRS、历元、垂直基准与 `ttlMs`）。 |
 | `vector_query_nearby` | PostGIS 3.7 / DuckDB | 基于 WGS84 椭球面精确距离（米）检索周边要素（`radius_m <= 50,000`、`limit <= 100`，默认不返几何）。 |
 | `vector_spatial_summary` | PostGIS 3.7 / DuckDB | AOI 合法性修复（`make_valid`）、椭球面积量算、分组统计与 `geo://results/{id}` 句柄。 |
-| `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` 高速聚合、`auto` 动态分辨率（50–350 格）、Polyfill 熔断、空间 k-匿名、15 位 hex 输出。 |
-| `raster_inspect_stac_cog` | GDAL / Rasterio | 零像元下载检视 COG/STAC 元数据、波段、NoData 与金字塔概览。 |
-| `raster_zonal_stats_h3` | GDAL + `exactextract` | 窗口化覆盖率加权分区统计（`AOI <= 25 km²`、H3 8–12 级）与 SCL 云/失相干掩膜剔除。 |
+| `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` 高速聚合、`auto` 动态分辨率（50–350 格）、Polyfill 熔断、空间 k-匿名、`filters` 属性过滤、15 位 hex 输出。 |
+| `raster_inspect_stac_cog` | GDAL / Rasterio | 零像元下载检视 COG/STAC 元数据、波段、NoData 与概览（支持 `layer_id`、`stac:<id>`、STAC `.json` 与 COG URI）。 |
+| `raster_zonal_stats_h3` | GDAL + `exactextract` | 窗口化覆盖率加权分区统计（`AOI <= 25 km²`、H3 8–12 级，支持 `layer_id`/`stac:<id>`/`asset_key`）与 SCL 掩膜剔除。 |
 | `resource_fetch_handle` | `HandleStore` | 租户绑定的 `geo://results/{handle_id}` 分页拉取。 |
 
 ---

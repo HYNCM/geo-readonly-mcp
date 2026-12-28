@@ -83,8 +83,8 @@ class DuckDBSandbox:
         except duckdb.Error as exc:
             raise RuntimeError(
                 "DuckDB 'spatial' extension is not installed or could not be loaded. "
-                "Run 'geo-readonly-mcp doctor' to inspect extension status, or pre-install via "
-                "python -c \"import duckdb; duckdb.connect().execute('INSTALL spatial;')\"."
+                "Run 'geo-readonly-mcp doctor --fix' to pre-install it into your extension directory, "
+                "or set GEO_MCP_DUCKDB_EXTENSION_DIR to a pre-populated directory."
             ) from exc
         try:
             con.execute("LOAD h3;")

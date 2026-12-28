@@ -62,3 +62,71 @@ def test_geodesic_area_accuracy_vs_epsg3857_distortion():
         assert area_3857 > area_geod * 1.30
         # Geodesic area at 40N for 0.1x0.1 deg is ~94.9 km^2
         assert area_geod > 70.0 and area_geod < 120.0
+
+
+async def test_h3_aggregate_region_filters(settings):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+    from geo_mcp.server import create_server
+
+    mcp, ctx = create_server(settings)
+    aoi = {
+        "type": "Polygon",
+        "coordinates": [[[116.60, 39.88], [116.70, 39.88], [116.70, 39.96], [116.60, 39.96], [116.60, 39.88]]],
+    }
+    try:
+        async with Client(mcp) as client:
+            matched = (
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": "insar_ps_points",
+                        "aoi_geojson": aoi,
+                        "h3_res": 8,
+                        "min_k": 1,
+                        "filters": {"observed_month": "2026-10"},
+                    },
+                )
+            ).data
+            assert matched["returned_cells"] >= 1
+
+            empty = (
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": "insar_ps_points",
+                        "aoi_geojson": aoi,
+                        "h3_res": 9,
+                        "min_k": 1,
+                        "filters": {"observed_month": "1999-01"},
+                    },
+                )
+            ).data
+            assert empty["returned_cells"] == 0
+
+            assets_filtered = (
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": "infrastructure_assets",
+                        "aoi_geojson": aoi,
+                        "h3_res": 8,
+                        "min_k": 1,
+                        "filters": {"risk_level": ["critical", "high"]},
+                    },
+                )
+            ).data
+            assert assets_filtered["returned_cells"] >= 1
+
+            with pytest.raises(ToolError, match="Filter column"):
+                await client.call_tool(
+                    "h3_aggregate_region",
+                    {
+                        "dataset": "insar_ps_points",
+                        "aoi_geojson": aoi,
+                        "h3_res": 9,
+                        "filters": {"tenant_id": "tenant_bj_water"},
+                    },
+                )
+    finally:
+        ctx.duckdb.close()

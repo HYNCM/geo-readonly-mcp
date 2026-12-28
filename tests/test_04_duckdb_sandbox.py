@@ -172,3 +172,43 @@ layers:
             con.execute("SELECT * FROM ST_Read('/etc/hosts');")
     finally:
         engine.close()
+
+
+def test_default_duckdb_extension_dir_and_missing_spatial_hint(tmp_path, monkeypatch):
+    from pathlib import Path
+    from geo_mcp.config import _default_duckdb_extension_dir
+    from geo_mcp.security.duckdb_sandbox import DuckDBSandbox
+
+    # Source checkout (has pyproject.toml) uses repo-local .duckdb_extensions
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text("[project]\nname='geo-readonly-mcp'\n", encoding="utf-8")
+    assert _default_duckdb_extension_dir(repo_root) == repo_root / ".duckdb_extensions"
+
+    # Installed wheel / uvx (no pyproject.toml) uses persistent user cache
+    site_root = tmp_path / "site-packages"
+    site_root.mkdir()
+    custom_cache = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(custom_cache))
+    assert _default_duckdb_extension_dir(site_root) == custom_cache / "geo-readonly-mcp" / "duckdb_extensions"
+
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    assert _default_duckdb_extension_dir(site_root) == Path.home() / ".cache" / "geo-readonly-mcp" / "duckdb_extensions"
+
+    # Missing spatial extension error guides user to doctor --fix
+    class _FakeCon:
+        def execute(self, sql: str):
+            if sql.strip().upper().startswith("SELECT NAME FROM DUCKDB_SETTINGS"):
+                class _Res:
+                    @staticmethod
+                    def fetchall():
+                        return []
+                return _Res()
+            if "LOAD spatial" in sql:
+                raise duckdb.IOException("Extension 'spatial' not found")
+            return None
+
+    monkeypatch.setattr("geo_mcp.security.duckdb_sandbox.duckdb.connect", lambda *a, **kw: _FakeCon())
+    sandbox = DuckDBSandbox(db_path=None, allowed_dirs=[tmp_path], spill_dir=tmp_path / "spill")
+    with pytest.raises(RuntimeError, match="doctor --fix"):
+        sandbox.connect_locked()

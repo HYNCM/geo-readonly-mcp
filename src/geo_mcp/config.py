@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -9,6 +10,15 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _default_duckdb_extension_dir(project_root: Path = _PROJECT_ROOT) -> Path:
+    """Use repo-local .duckdb_extensions in source checkouts; persistent user cache when installed."""
+    if (project_root / "pyproject.toml").is_file():
+        return project_root / ".duckdb_extensions"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    cache_root = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return cache_root / "geo-readonly-mcp" / "duckdb_extensions"
 
 
 class GeoMCPSettings(BaseSettings):
@@ -20,7 +30,7 @@ class GeoMCPSettings(BaseSettings):
 
     readonly_data_dir: Path = Field(default=_PROJECT_ROOT / "data" / "readonly")
     duckdb_path: Path = Field(default=_PROJECT_ROOT / "data" / "readonly" / "operational.duckdb")
-    duckdb_extension_dir: Path = Field(default=_PROJECT_ROOT / ".duckdb_extensions")
+    duckdb_extension_dir: Path = Field(default_factory=_default_duckdb_extension_dir)
     layers_config: Optional[Path] = Field(default=None)
     data_dir: Optional[Path] = Field(default=None)
     spill_dir: Path = Field(default=Path("/tmp/geo_mcp_spill"))

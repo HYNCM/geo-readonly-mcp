@@ -143,9 +143,9 @@ Starter templates are included in `config/templates/`:
 | `catalog_discover_layers` | `LayersCatalog` | List configured vector/lakehouse/raster/STAC layers with CRS, epoch, vertical datum, and `ttlMs`. |
 | `vector_query_nearby` | PostGIS 3.7 / DuckDB | Exact WGS84 spheroidal distance search (`radius_m <= 50,000`, `limit <= 100`, geometry off by default). |
 | `vector_spatial_summary` | PostGIS 3.7 / DuckDB | AOI validation/repair (`make_valid`), geodesic area (`km²`), grouped stats + `geo://results/{id}` handle. |
-| `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` aggregation, `auto` resolution (50–350 cells), polyfill circuit breaker, k-anonymity, 15-hex output. |
-| `raster_inspect_stac_cog` | GDAL / Rasterio | Zero-pixel-download header, CRS, band, nodata, and overview inspection. |
-| `raster_zonal_stats_h3` | GDAL + `exactextract` | Windowed coverage-weighted zonal stats (`AOI <= 25 km²`, H3 res 8–12) with SCL cloud/decorrelation masking. |
+| `h3_aggregate_region` | DuckDB 2.0 + H3 | `UBIGINT` aggregation, `auto` resolution (50–350 cells), polyfill circuit breaker, k-anonymity, `filters`, 15-hex output. |
+| `raster_inspect_stac_cog` | GDAL / Rasterio | Zero-pixel-download header, CRS, band, nodata, and overview inspection (`layer_id`, `stac:<id>`, STAC `.json`, COG URI). |
+| `raster_zonal_stats_h3` | GDAL + `exactextract` | Windowed coverage-weighted zonal stats (`AOI <= 25 km²`, H3 res 8–12, `layer_id`/`stac:<id>`/`asset_key`) with SCL masking. |
 | `resource_fetch_handle` | `HandleStore` | Tenant-bound paginated retrieval for `geo://results/{handle_id}` handles. |
 
 ---

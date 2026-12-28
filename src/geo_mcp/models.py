@@ -37,6 +37,7 @@ class LayerCatalogItem(BaseModel):
     fields: List[str]
     field_types: Dict[str, str] = Field(default_factory=dict)
     sample_groups: Dict[str, List[Any]] = Field(default_factory=dict)
+    asset_keys: List[str] = Field(default_factory=list)
     uri_or_table: str
 
 

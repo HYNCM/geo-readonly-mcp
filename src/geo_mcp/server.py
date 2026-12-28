@@ -71,6 +71,7 @@ class ServerContext:
         self.raster = RasterEngine(
             settings,
             extra_allowed_dirs=self.duckdb.catalog.local_data_dirs({"cog", "stac_catalog"}),
+            catalog=self.duckdb.catalog,
         )
         self.oauth = OAuth2ResourceServer(
             issuer=settings.oauth_issuer,
@@ -251,8 +252,9 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         aoi_geojson: Optional[Dict[str, Any]] = None,
         h3_res: Any = "auto",
         min_k: Optional[int] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Aggregate point dataset into H3 hexagons with auto-resolution (50-350 cells), polyfill circuit breaker, and k-anonymity."""
+        """Aggregate point dataset into H3 hexagons with auto-resolution (50-350 cells), polyfill circuit breaker, k-anonymity, and optional attribute filters."""
         tenant_id = _resolve_tenant(cfg, http_mode)
         with trace_mcp_tool("h3_aggregate_region", engine="duckdb_h3_ubigint", protocol_version=cfg.protocol_version) as span:
             try:
@@ -263,6 +265,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                     h3_res=h3_res,
                     min_k=min_k,
                     tenant_id=tenant_id,
+                    filters=filters,
                 )
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.h3_res", res["h3_res"])
@@ -278,11 +281,12 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
     def raster_inspect_stac_cog(
         asset_uri: str,
         bands: Optional[List[int]] = None,
+        asset_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Inspect Cloud Optimized GeoTIFF / STAC asset header metadata (CRS, datum, bands, overviews) with zero pixel downloads."""
+        """Inspect Cloud Optimized GeoTIFF / STAC asset metadata (accepts layer_id, stac:<item_id>, STAC .json, COG path, or allowlisted HTTPS URL) with zero pixel downloads."""
         with trace_mcp_tool("raster_inspect_stac_cog", engine="gdal_rasterio", protocol_version=cfg.protocol_version) as span:
             try:
-                res = ctx.raster.inspect_stac_cog(asset_uri=asset_uri, bands=bands)
+                res = ctx.raster.inspect_stac_cog(asset_uri=asset_uri, bands=bands, asset_key=asset_key)
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.payload_bytes", size_b)
                 return res
@@ -299,8 +303,9 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
         h3_res: int = 10,
         stats: Optional[List[Literal["mean", "min", "max", "p50", "p90"]]] = None,
         apply_quality_mask: bool = True,
+        asset_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Compute windowed Raster-to-H3 zonal statistics (AOI <= 25 km^2, H3 res 8-12) with SCL cloud/decorrelation masking."""
+        """Compute windowed Raster-to-H3 zonal statistics (accepts layer_id, stac:<item_id>, COG path, or allowlisted HTTPS URL; AOI <= 25 km^2, H3 res 8-12) with SCL masking."""
         with trace_mcp_tool("raster_zonal_stats_h3", engine="gdal_rasterio_exactextract", protocol_version=cfg.protocol_version) as span:
             try:
                 res = ctx.raster.zonal_stats_h3(
@@ -310,6 +315,7 @@ def create_server(settings: Optional[GeoMCPSettings] = None, http_mode: bool = F
                     h3_res=h3_res,
                     stats=list(stats) if stats else None,
                     apply_quality_mask=apply_quality_mask,
+                    asset_key=asset_key,
                 )
                 size_b = enforce_response_budget(res, cfg.max_response_bytes)
                 span.set_attribute("geo.h3_res", res["h3_res"])

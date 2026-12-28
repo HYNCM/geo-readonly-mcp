@@ -228,7 +228,29 @@ class DuckDBEngine:
                     stac_data = json.loads(stac_path.read_text(encoding="utf-8"))
                     for feat in stac_data.get("features", []):
                         assets = feat.get("assets", {})
-                        first_asset = next(iter(assets.values()), {})
+                        if not isinstance(assets, dict):
+                            assets = {}
+                        asset_keys = list(assets.keys())
+                        preferred_asset = next(
+                            (
+                                a
+                                for a in assets.values()
+                                if isinstance(a, dict)
+                                and (
+                                    "data" in (a.get("roles") or [])
+                                    or "geotiff" in str(a.get("type", "")).lower()
+                                    or str(a.get("href", "")).lower().endswith((".tif", ".tiff", ".zarr"))
+                                )
+                            ),
+                            next((a for a in assets.values() if isinstance(a, dict)), {}),
+                        )
+                        band_names: List[str] = []
+                        for asset_obj in assets.values():
+                            if not isinstance(asset_obj, dict):
+                                continue
+                            for b in asset_obj.get("bands", []) or []:
+                                if isinstance(b, dict) and b.get("name") and b["name"] not in band_names:
+                                    band_names.append(str(b["name"]))
                         catalog_items.append(
                             LayerCatalogItem(
                                 layer_id=f"stac:{feat['id']}",
@@ -240,8 +262,9 @@ class DuckDBEngine:
                                 vertical_datum=feat["properties"].get("vertical_datum"),
                                 recommended_h3_res=lcfg.recommended_h3_res,
                                 bbox_wgs84=feat["bbox"],
-                                fields=[b["name"] for b in first_asset.get("bands", [])],
-                                uri_or_table=first_asset.get("href", ""),
+                                fields=band_names,
+                                asset_keys=asset_keys,
+                                uri_or_table=preferred_asset.get("href", ""),
                             )
                         )
                 continue
@@ -641,6 +664,7 @@ class DuckDBEngine:
         h3_res: Any = "auto",
         min_k: Optional[int] = None,
         tenant_id: Optional[str] = None,
+        filters: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         lcfg = self.catalog.get_layer(dataset)
         if lcfg.geometry_type != "point" and not lcfg.h3_columns:
@@ -679,12 +703,13 @@ class DuckDBEngine:
         wkt_query = geom_query.wkt
         bbox_filter = self._bbox_filter(lcfg)
         tenant_clause, tenant_params = self._tenant_sql(lcfg, resolved_tenant)
+        filter_clause, filter_params = self._filter_sql(lcfg, filters)
         geom_expr = self._geom_expr(lcfg)
         x_expr, y_expr = (None, None) if lcfg.h3_columns else self._xy_exprs(lcfg)
         params: List[Any] = (
-            [q_maxx, q_minx, q_maxy, q_miny, wkt_query, *tenant_params]
+            [q_maxx, q_minx, q_maxy, q_miny, wkt_query, *tenant_params, *filter_params]
             if bbox_filter
-            else [wkt_query, *tenant_params]
+            else [wkt_query, *tenant_params, *filter_params]
         )
 
         with self._lock:
@@ -716,7 +741,7 @@ class DuckDBEngine:
                     ROUND(QUANTILE_CONT({val_col}, 0.10), 2) AS p10_vel
                 FROM {src}
                 WHERE {bbox_filter}
-                  ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
+                  ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}{filter_clause}
                 GROUP BY 1
             """
             assert_safe_sql_template(sql)
@@ -744,7 +769,7 @@ class DuckDBEngine:
                     SELECT {src_col} AS h3_uint, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
+                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}{filter_clause}
                 """
                 assert_safe_sql_template(sql)
                 with self._lock:
@@ -760,7 +785,7 @@ class DuckDBEngine:
                     SELECT {y_expr}, {x_expr}, {val_col}
                     FROM {src}
                     WHERE {bbox_filter}
-                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}
+                      ST_Intersects({geom_expr}, ST_GeomFromText(?)){tenant_clause}{filter_clause}
                     LIMIT 500000
                 """
                 assert_safe_sql_template(sql)

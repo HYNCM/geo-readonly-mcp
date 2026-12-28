@@ -39,6 +39,9 @@ async def test_all_7_tools_registered_with_readonly_annotations(settings):
             by_name = {t.name: t for t in tools}
             assert "filters" in (by_name["vector_query_nearby"].input_schema.get("properties") or {})
             assert "filters" in (by_name["vector_spatial_summary"].input_schema.get("properties") or {})
+            assert "filters" in (by_name["h3_aggregate_region"].input_schema.get("properties") or {})
+            assert "asset_key" in (by_name["raster_inspect_stac_cog"].input_schema.get("properties") or {})
+            assert "asset_key" in (by_name["raster_zonal_stats_h3"].input_schema.get("properties") or {})
 
             cat = (await client.call_tool("catalog_discover_layers", {"source_type": "vector"})).data
             infra = next(l for l in cat["layers"] if l["layer_id"] == "infrastructure_assets")
